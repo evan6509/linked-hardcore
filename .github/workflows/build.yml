@@ -7,7 +7,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        minecraft: ['26.2', '26.3', '26.4']
+        minecraft: ['26.2', '26.3', '26.4', '26.4.1']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4

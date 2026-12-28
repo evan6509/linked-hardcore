@@ -20,7 +20,8 @@ class TargetMetadataTest {
     private static final Map<String, Requirements> TARGETS = Map.of(
         "26.2", new Requirements("0.156.0+26.2", "0.155.0+26.2", "0.19.3", "0.19.2"),
         "26.3", new Requirements("0.165.0+26.3", "0.164.0+26.3", "0.19.3", "0.19.2"),
-        "26.4", new Requirements("0.169.4+26.4", "0.169.3+26.4", "0.20.1", "0.20.0")
+        "26.4", new Requirements("0.169.4+26.4", "0.169.3+26.4", "0.20.1", "0.20.0"),
+        "26.4.1", new Requirements("0.170.1+26.4.1", "0.170.0+26.4.1", "0.20.1", "0.20.0")
     );
     private static JsonObject depends;
     private static String target;

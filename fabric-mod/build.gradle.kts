@@ -19,6 +19,7 @@ val targets = mapOf(
     "26.2" to FabricTarget("0.156.0+26.2", "0.19.3", "v2.12.0", "~26.2"),
     "26.3" to FabricTarget("0.165.0+26.3", "0.19.3", "v2.12.0", "~26.3"),
     "26.4" to FabricTarget("0.169.4+26.4", "0.20.1", "v2.13.0", "26.4"),
+    "26.4.1" to FabricTarget("0.170.1+26.4.1", "0.20.1", "v2.13.0", "26.4.1"),
 )
 val minecraftTarget = providers.gradleProperty("minecraft_version").get()
 val target = targets[minecraftTarget]
