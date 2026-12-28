@@ -10,17 +10,28 @@ import org.junit.jupiter.api.Test;
 
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class TargetMetadataTest {
+    private record Requirements(String api, String olderApi, String loader, String olderLoader) {}
+    private static final Map<String, Requirements> TARGETS = Map.of(
+        "26.2", new Requirements("0.156.0+26.2", "0.155.0+26.2", "0.19.3", "0.19.2"),
+        "26.3", new Requirements("0.165.0+26.3", "0.164.0+26.3", "0.19.3", "0.19.2"),
+        "26.4", new Requirements("0.169.4+26.4", "0.169.3+26.4", "0.20.1", "0.20.0")
+    );
     private static JsonObject depends;
     private static String target;
+    private static Requirements required;
 
     @BeforeAll
     static void loadBuiltMetadata() throws Exception {
         SharedConstants.tryDetectVersion();
         target = SharedConstants.getCurrentVersion().id();
+        required = TARGETS.get(target);
+        assertNotNull(required, target);
         try (var stream = TargetMetadataTest.class.getResourceAsStream("/fabric.mod.json")) {
             assertNotNull(stream);
             depends = JsonParser.parseReader(new InputStreamReader(stream, StandardCharsets.UTF_8))
@@ -34,25 +45,23 @@ class TargetMetadataTest {
 
     @Test
     void metadataAcceptsActualMappedMinecraftAndRejectsOtherTargets() throws Exception {
-        assertTrue(target.equals("26.2") || target.equals("26.3"), target);
         assertTrue(accepts("minecraft", target));
-        assertFalse(accepts("minecraft", target.equals("26.2") ? "26.3" : "26.2"));
-        assertFalse(accepts("minecraft", "26.4"));
-        assertFalse(accepts("minecraft", "26.1"));
+        for (String other : List.of("26.1", "26.2", "26.3", "26.4", "26.4.1", "26.4.2", "26.5")) {
+            if (!other.equals(target)) assertFalse(accepts("minecraft", other), other);
+        }
     }
 
     @Test
     void apiMinimumMatchesCompiledTarget() throws Exception {
-        String api = target.equals("26.2") ? "0.156.0+26.2" : "0.165.0+26.3";
-        assertEquals(">=" + api, depends.get("fabric-api").getAsString());
-        assertTrue(accepts("fabric-api", api));
-        assertFalse(accepts("fabric-api", target.equals("26.2") ? "0.155.0+26.2" : "0.164.0+26.3"));
+        assertEquals(">=" + required.api(), depends.get("fabric-api").getAsString());
+        assertTrue(accepts("fabric-api", required.api()));
+        assertFalse(accepts("fabric-api", required.olderApi()));
     }
 
     @Test
     void loaderAndJavaPredicatesEnforceMinimums() throws Exception {
-        assertTrue(accepts("fabricloader", "0.19.3"));
-        assertFalse(accepts("fabricloader", "0.19.2"));
+        assertTrue(accepts("fabricloader", required.loader()));
+        assertFalse(accepts("fabricloader", required.olderLoader()));
         assertTrue(accepts("java", "25"));
         assertFalse(accepts("java", "24"));
     }

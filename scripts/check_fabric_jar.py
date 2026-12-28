@@ -6,12 +6,28 @@ from pathlib import Path
 import unittest
 from zipfile import ZipFile
 from io import BytesIO
+from typing import NamedTuple
+
+
+class Target(NamedTuple):
+    minecraft: str
+    api: str
+    loader: str
+    proxy: str
+    proxy_minecraft: str
+
+
+TARGETS = {
+    '26.2': Target('~26.2', '0.156.0+26.2', '0.19.3', '2.12.0', '>=26.1'),
+    '26.3': Target('~26.3', '0.165.0+26.3', '0.19.3', '2.12.0', '>=26.1'),
+    '26.4': Target('26.4', '0.169.4+26.4', '0.20.1', '2.13.0', '>=26.4'),
+}
 
 parser = argparse.ArgumentParser()
-parser.add_argument('--target', choices=('26.2', '26.3'), required=True)
+parser.add_argument('--target', choices=TARGETS, required=True)
 parser.add_argument('jar', type=Path)
 args = parser.parse_args()
-API = {'26.2': '0.156.0+26.2', '26.3': '0.165.0+26.3'}
+target = TARGETS[args.target]
 
 
 class InstallableJarTest(unittest.TestCase):
@@ -25,13 +41,13 @@ class InstallableJarTest(unittest.TestCase):
         cls.jar.close()
 
     def test_minecraft_is_limited_to_built_target(self):
-        self.assertEqual(self.metadata['depends']['minecraft'], '~' + args.target)
+        self.assertEqual(self.metadata['depends']['minecraft'], target.minecraft)
 
     def test_target_api_minimum(self):
-        self.assertEqual(self.metadata['depends']['fabric-api'], '>=' + API[args.target])
+        self.assertEqual(self.metadata['depends']['fabric-api'], '>=' + target.api)
 
     def test_loader_and_java_minimum(self):
-        self.assertEqual(self.metadata['depends']['fabricloader'], '>=0.19.3')
+        self.assertEqual(self.metadata['depends']['fabricloader'], '>=' + target.loader)
         self.assertEqual(self.metadata['depends']['java'], '>=25')
 
     def test_server_entrypoint_is_present(self):
@@ -45,8 +61,8 @@ class InstallableJarTest(unittest.TestCase):
         with ZipFile(BytesIO(self.jar.read(nested[0]['file']))) as proxy:
             metadata = json.loads(proxy.read('fabric.mod.json'))
         self.assertEqual(metadata['id'], 'fabricproxy-lite')
-        self.assertEqual(metadata['version'], '2.12.0')
-        self.assertEqual(metadata['depends']['minecraft'], '>=26.1')
+        self.assertEqual(metadata['version'], target.proxy)
+        self.assertEqual(metadata['depends']['minecraft'], target.proxy_minecraft)
 
 
 if __name__ == '__main__':
