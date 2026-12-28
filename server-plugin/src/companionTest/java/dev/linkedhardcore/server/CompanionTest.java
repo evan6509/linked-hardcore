@@ -11,6 +11,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -35,7 +36,7 @@ class CompanionTest {
     private PluginConfig.BackendServer backend;
 
     @BeforeEach void setup() throws IOException {
-        assertEquals(4, Protocol.PROTOCOL_VERSION);
+        assertTrue(Protocol.PROTOCOL_VERSION == 3 || Protocol.PROTOCOL_VERSION == 4);
         assertEquals(Protocol.CHANNEL_NAME, Wire.CHANNEL);
         when(plugin.getLogger()).thenReturn(mock(Logger.class));
         Files.writeString(dir.resolve("world-generation.json"), """
@@ -77,7 +78,8 @@ class CompanionTest {
     @Test void firstUseHeartbeatAndNoResetAuthority() throws IOException {
         var first = BackendSnapshot.read(backend, 5);
         assertTrue(first.prepared());
-        assertTrue(first.installedModifiers().isEmpty());
+        var statusJson = com.google.gson.JsonParser.parseString(Files.readString(dir.resolve("status.json")));
+        assertTrue(statusJson.getAsJsonObject().getAsJsonArray("installedModifiers").isEmpty());
         var p = arrive(victim);
         assertNotNull(BackendSnapshot.readContinuation(backend, 5));
         ticks(20);
@@ -137,7 +139,14 @@ class CompanionTest {
         assertEquals("Velocity controls this run.", game.command("start", null));
     }
 
-    @Test void waitDuplicateRetargetReadyAndCounters() throws IOException {
+    // The v3 proxy lacks scoped transfers. Check v4 wire bytes in either checkout,
+    // and cross-check the actual companion codec whenever v4 is present.
+    private static byte[] scopedFrame(int opcode, UUID token) {
+        return ByteBuffer.allocate(17).put((byte) opcode).putLong(token.getMostSignificantBits())
+                .putLong(token.getLeastSignificantBits()).array();
+    }
+
+    @Test void waitDuplicateRetargetReadyAndCounters() throws Exception {
         var p = arrive(victim);
         game.receive(p, Protocol.encodePrepareTransfer());
         game.receive(p, Protocol.encodeRunTimer(3_723_000, true));
@@ -148,23 +157,30 @@ class CompanionTest {
         game.tick();
         assertEquals(GameMode.SPECTATOR, p.getGameMode());
         UUID old = UUID.randomUUID(), token = UUID.randomUUID();
-        game.receive(p, Protocol.encodePrepareTransfer(old));
+        game.receive(p, scopedFrame(0x0d, old));
         ticks(20);
         game.receive(p, Protocol.encodeWaitForServer());
         ticks(45);
         assertTrue(frames.isEmpty());
-        game.receive(p, Protocol.encodePrepareTransfer(old));
+        game.receive(p, scopedFrame(0x0d, old));
         ticks(35);
-        game.receive(p, Protocol.encodePrepareTransfer(token));
+        game.receive(p, scopedFrame(0x0d, token));
         ticks(30);
-        game.receive(p, Protocol.encodePrepareTransfer(token));
+        game.receive(p, scopedFrame(0x0d, token));
         ticks(9);
         assertTrue(frames.isEmpty());
         game.tick();
-        var ready = Protocol.decodeInbound(frames.getFirst()).orElseThrow();
-        assertEquals(Protocol.OP_SCOPED_READY, ready.opcode());
-        assertEquals(token, ready.playerUuid());
-        game.receive(p, Protocol.encodePrepareTransfer(token));
+        assertArrayEquals(scopedFrame(0x0e, token), frames.getFirst());
+        if (Protocol.PROTOCOL_VERSION == 4) {
+            var prepare = Protocol.class.getMethod("encodePrepareTransfer", UUID.class);
+            assertArrayEquals(scopedFrame(0x0d, token), (byte[]) prepare.invoke(null, token));
+            var ready = Protocol.decodeInbound(frames.getFirst()).orElseThrow();
+            assertEquals(0x0e, ready.opcode());
+            assertEquals(token, ready.playerUuid());
+        } else {
+            assertTrue(Protocol.decodeInbound(frames.getFirst()).isEmpty());
+        }
+        game.receive(p, scopedFrame(0x0d, token));
         game.tick();
         assertEquals(2, frames.size());
         restart();
@@ -179,7 +195,7 @@ class CompanionTest {
         var other = arrive(UUID.randomUUID());
         doNothing().when(other).setGameMode(any());
         game.death(victim, p);
-        game.receive(p, Protocol.encodePrepareTransfer(UUID.randomUUID()));
+        game.receive(p, scopedFrame(0x0d, UUID.randomUUID()));
         ticks(50);
         assertEquals(1, frames.size());
         game.receive(p, Protocol.encodeAck(victim, GENERATION));

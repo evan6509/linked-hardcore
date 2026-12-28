@@ -50,8 +50,9 @@ restoration to finish before removing the plugin.
 
 ## Optional Velocity backend
 
-Use only with the matching protocol v4 Velocity companion in this checkout,
-an isolated network and freshly provisioned disposable backends. **Do not
+This mode requires a protocol v4 Velocity companion. If the accompanying
+proxy uses protocol v3, use standalone mode. Protocol v3 cannot complete
+scoped transfers. Use an isolated network and fresh disposable backends. **Do not
 attach the Docker entrypoint, Sisyphus or another reset executor.** Velocity
 can write reset requests after transfer. This plugin never accepts or
 acknowledges them. A retired source stays parked with its files intact.
@@ -108,8 +109,8 @@ generation and victim over a player connection advertising the channel every
 waits. WAIT and scoped PREPARE keep players spectating. Repeated tokens keep
 their deadline. Readiness requires spectator confirmation for every current
 session and no pending death ACK. The proxy must replay preparation after
-a restart. See [the wire protocol](../docs/PROTOCOL.md) and
-[the schema-2 contract](../docs/RESET_CONTRACT.md).
+a restart. Scoped PREPARE (0x0d) and READY (0x0e) each carry the same
+16-byte transfer UUID in big-endian order.
 
 **Limits.** No Fabric journal import, modifier APIs, dragon victory reports,
 legacy unscoped transfer, reset completion, world recycling or bundled proxy.
@@ -139,7 +140,9 @@ The Spigot API JAR SHA-256 fingerprints identify the snapshots used.
 Tests cover descriptor and API linkage, both Spigot JavaPluginLoader
 versions against a mocked server, death and respawn, delayed restoration,
 session replacement, restart, malformed data and protocol compatibility
-with the checkout's Velocity 4.0.0 API codec and heartbeat reader.
+with the checkout's shared Velocity messages and heartbeat reader. Tests
+check scoped transfers against v4 byte sequences and also against the proxy
+codec when the checkout contains protocol v4.
 The Folia suites drive global and entity schedulers from each matching
 development bundle on simulated entity handles and region threads. They
 exercise ownership changes, retirement, concurrent deaths and stale tasks.
