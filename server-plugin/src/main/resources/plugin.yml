@@ -1,0 +1,14 @@
+name: LinkedHardcore
+main: dev.linkedhardcore.server.LinkedLivesPlugin
+version: '${version}'
+api-version: '26.2'
+folia-supported: true
+description: Share one life across the server, with optional Velocity handoff.
+commands:
+  linkedlives:
+    description: View the shared life or manage a standalone run
+    usage: /linkedlives [status|start|stop]
+permissions:
+  linkedhardcore.admin:
+    description: Start or stop a standalone linked life
+    default: op
