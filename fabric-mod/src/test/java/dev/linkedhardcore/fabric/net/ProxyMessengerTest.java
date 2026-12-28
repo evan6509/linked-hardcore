@@ -1,17 +1,26 @@
 package dev.linkedhardcore.fabric.net;
 
 import dev.linkedhardcore.fabric.config.ModConfig;
+import dev.linkedhardcore.fabric.death.TransferCountdown;
+import dev.linkedhardcore.velocity.net.Protocol.DeathCounter;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.SharedConstants;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.numbers.BlankFormat;
+import net.minecraft.network.protocol.game.ClientboundSetActionBarTextPacket;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.ServerScoreboard;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.server.players.PlayerList;
+import net.minecraft.world.level.GameType;
+import net.minecraft.world.scores.DisplaySlot;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.ArgumentCaptor;
 
 import java.nio.file.Path;
 import java.nio.ByteBuffer;
@@ -20,6 +29,10 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 
+import static dev.linkedhardcore.velocity.net.Protocol.encodeDeathCounters;
+import static dev.linkedhardcore.velocity.net.Protocol.encodePrepareTransfer;
+import static dev.linkedhardcore.velocity.net.Protocol.encodeRunTimer;
+import static dev.linkedhardcore.velocity.net.Protocol.encodeWaitForServer;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
@@ -35,6 +48,60 @@ class ProxyMessengerTest {
         }
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
+    }
+
+    @Test
+    void proxyFramesUpdateVanillaSidebarWithoutDroppingTheTimer() {
+        MinecraftServer server = server();
+        ServerScoreboard scoreboard = new ServerScoreboard(server);
+        when(server.getScoreboard()).thenReturn(scoreboard);
+        ProxyMessenger messenger = messenger(new AtomicLong());
+        messenger.handleInbound(server, encodeRunTimer(3_723_000, true));
+        messenger.handleInbound(server, encodeDeathCounters(List.of(new DeathCounter(UUID.randomUUID(), "Alex", 2))));
+
+        var sidebar = scoreboard.getDisplayObjective(DisplaySlot.SIDEBAR);
+        assertNotNull(sidebar);
+        var scores = scoreboard.listPlayerScores(sidebar);
+        assertEquals(2, scores.size());
+        assertTrue(scores.stream().anyMatch(row -> row.owner().equals("Alex") && row.value() == 2));
+        messenger.handleInbound(server, encodeDeathCounters(List.of()));
+        var remaining = scoreboard.listPlayerScores(sidebar);
+        assertEquals(1, remaining.size());
+        var timer = remaining.iterator().next();
+        assertEquals("§cRun ended: 01:02:03", timer.display().getString());
+        assertEquals(BlankFormat.INSTANCE, timer.numberFormatOverride());
+    }
+
+    @Test
+    void waitThenTransferSpectatesThePlayerAndSignalsReadyOnceBeforeSurvivalOnArrival() {
+        ServerPlayer player = player(UUID.randomUUID());
+        player.connection = mock(ServerGamePacketListenerImpl.class);
+        when(player.getHealth()).thenReturn(20f);
+        MinecraftServer server = server(player);
+        ProxyMessenger messenger = messenger(new AtomicLong());
+        var countdown = new TransferCountdown(new ModConfig("a", 10, 0), messenger);
+        messenger.setTransferCountdown(countdown);
+
+        try (var networking = mockStatic(ServerPlayNetworking.class)) {
+            messenger.handleInbound(server, encodeWaitForServer());
+            verify(player).setGameMode(GameType.SPECTATOR);
+            var bar = ArgumentCaptor.forClass(ClientboundSetActionBarTextPacket.class);
+            verify(player.connection).send(bar.capture());
+            assertTrue(bar.getValue().text().getString().contains("Waiting for available server"));
+            countdown.tick(server);
+            networking.verifyNoInteractions();
+
+            messenger.handleInbound(server, encodePrepareTransfer());
+            countdown.tick(server);
+            countdown.tick(server);
+            var ready = ArgumentCaptor.forClass(LinkedHardcorePayload.class);
+            networking.verify(() -> ServerPlayNetworking.send(eq(player), ready.capture()), times(1));
+            assertArrayEquals(Protocol.encodeTransferReady(), ready.getValue().data());
+        }
+
+        when(player.gameMode()).thenReturn(GameType.SPECTATOR);
+        countdown.respawnOnJoin(player);
+        verify(player).setGameMode(GameType.SURVIVAL);
     }
 
     @Test
