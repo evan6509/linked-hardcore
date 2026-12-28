@@ -68,10 +68,20 @@ official game JAR for each target. These versions need no separate mappings.
 
 ## Releases and verification
 
-The build workflow checks each Minecraft target on pushes and pull requests
-and uploads build and test artifacts. It does not publish releases. Version
-`0.1.0` in artifact names is the project build version. Changes reach `main`
-through review of a `codex/development` pull request.
+After a merge or other push to `main`, the [workflow](.github/workflows/build.yml)
+publishes a [GitHub Release](https://github.com/evan6509/linked-hardcore/releases)
+only when all four builds, tests and JAR checks pass. Pull requests,
+`codex/development` pushes and manual workflow runs only validate the build.
+
+Download one `linked-hardcore-fabric-mc<game>-<version>.jar` for your Minecraft
+version and the shared `linked-hardcore-velocity-<version>.jar` for the proxy.
+Install both from the same release. The backend also requires the Fabric API
+shown in the [version matrix](#version-matrix).
+
+Release tags use `v0.1.<workflow run number>`. A retry keeps the same version
+and commit. Validation runs can leave gaps in the numbering. The release job
+checks the published tag and the SHA-256 digest of each downloadable JAR.
+Local builds and Docker retain the default project version `0.1.0`.
 
 ### Verification status
 
@@ -84,7 +94,7 @@ unverified.
 
 ## Building
 
-Install Java 25 and `jq` before building. The Java regression suite invokes the
+Install Java 25, Python 3 and `jq` before packaging. The Java regression suite invokes the
 shell reset executor on disposable fixtures, so `jq` is required for tests too.
 
 ```sh
@@ -114,7 +124,8 @@ python3 docker/tests/proxy_config_test.py
 python3 docker/tests/build_prerequisites_test.py
 ```
 
-Outputs:
+The packaging script stages installable JARs under
+`build/release/<version>/<game>/`. The default Gradle output paths are below.
 
 | Artifact | Path |
 |----------|------|

@@ -26,6 +26,8 @@ TARGETS = {
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--target', choices=TARGETS, required=True)
+parser.add_argument('--version')
+parser.add_argument('--velocity', type=Path)
 parser.add_argument('jar', type=Path)
 args = parser.parse_args()
 target = TARGETS[args.target]
@@ -52,9 +54,21 @@ class InstallableJarTest(unittest.TestCase):
         self.assertEqual(self.metadata['depends']['java'], '>=25')
 
     def test_server_entrypoint_is_present(self):
+        self.assertEqual(self.metadata['id'], 'linkedhardcore')
         self.assertEqual(self.metadata['environment'], 'server')
+        self.assertTrue(self.metadata['entrypoints']['server'])
         for entrypoint in self.metadata['entrypoints']['server']:
             self.assertIn(entrypoint.replace('.', '/') + '.class', self.jar.namelist())
+        if args.version:
+            self.assertEqual(self.metadata['version'], args.version)
+
+    @unittest.skipUnless(args.velocity, 'No Velocity JAR supplied')
+    def test_matching_velocity_plugin(self):
+        with ZipFile(args.velocity) as plugin:
+            metadata = json.loads(plugin.read('velocity-plugin.json'))
+            self.assertEqual(metadata['id'], 'linkedhardcore')
+            self.assertEqual(metadata['version'], self.metadata['version'])
+            self.assertIn(metadata['main'].replace('.', '/') + '.class', plugin.namelist())
 
     def test_bundled_forwarder_is_installable(self):
         nested = self.metadata['jars']

@@ -77,6 +77,20 @@ pair.
 No live servers, real client joins, end-to-end proxy transfers, Docker
 deployments or release workflows were exercised.
 
+### Release packaging follow-up
+
+For the release workflow, the same four targets were rebuilt with a local
+sample version of `0.1.42`. All 33 Fabric tests per target and the 73 shared
+Velocity tests passed. A sixth package check now verifies the Velocity plugin
+entry point and version against the Fabric JAR. The five staged JARs contained
+matching descriptor and manifest versions. A disposable Velocity 4.4.1 proxy
+loaded the versioned plugin and answered `lh status`. The default 26.2 build
+still generated the original `0.1.0` paths used by Docker.
+
+Local tests used a simulated GitHub CLI to exercise first publication, reruns,
+interrupted draft uploads, conflicting tags, missing or corrupt assets and
+the main-branch guard. These checks did not create a tag or GitHub Release.
+
 ## Historical validation for 26.2 and 26.3, 2026-10-24
 
 Validated locally on 2026-10-24 with the exported JDK 25.0.5+8. This extends

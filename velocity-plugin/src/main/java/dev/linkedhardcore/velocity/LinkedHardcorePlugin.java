@@ -42,7 +42,7 @@ import java.util.Map;
 @Plugin(
     id = "linkedhardcore",
     name = "Linked Hardcore",
-    version = "0.1.0",
+    version = BuildVersion.VERSION,
     description = "Linked life pool across multiple Fabric backends behind Velocity.",
     authors = {"linked-hardcore"}
 )

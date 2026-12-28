@@ -1,8 +1,25 @@
-import org.gradle.api.tasks.SourceSet;
-
 plugins {
     java
 }
+
+// The Velocity annotation processor needs a compile-time constant.
+val generatePluginVersion = tasks.register("generatePluginVersion") {
+    val pluginVersion = project.version.toString()
+    val sources = layout.buildDirectory.dir("generated/sources/pluginVersion")
+    inputs.property("version", pluginVersion)
+    outputs.dir(sources)
+    doLast {
+        val file = sources.get().file("dev/linkedhardcore/velocity/BuildVersion.java").asFile
+        file.parentFile.mkdirs()
+        file.writeText("""
+            package dev.linkedhardcore.velocity;
+            final class BuildVersion {
+                static final String VERSION = "$pluginVersion";
+            }
+        """.trimIndent())
+    }
+}
+sourceSets.main { java.srcDir(generatePluginVersion) }
 
 repositories {
     maven("https://repo.papermc.io/repository/maven-public/")
