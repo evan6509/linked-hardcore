@@ -47,49 +47,40 @@ protocol, and `docs/RESET_CONTRACT.md` for the reset-agent contract.
 
 ## Version matrix
 
-Development-branch build pins (not a published release or a compatibility claim
-for other Minecraft targets):
+Use **Java 25** and the same Minecraft version on every backend. Install the
+matching Fabric API separately. Each Linked Hardcore JAR bundles the listed
+FabricProxy-Lite version.
 
-| Component          | Version |
-|--------------------|---------|
-| Minecraft          | 26.2 (default), 26.3 (selectable) |
-| Fabric Loader      | 0.19.3 |
-| Fabric Loom        | 1.17-SNAPSHOT (1.17 line) |
-| Fabric API         | 0.156.0+26.2 / 0.165.0+26.3 respectively |
-| Java               | 25 (repository compile/runtime target) |
-| Velocity           | 4.0.0 |
-| FabricProxy-Lite   | 2.12.0 (bundled into the mod jar, MIT license) |
+| Minecraft | Fabric Loader | Fabric API | FabricProxy-Lite | Minecraft predicate |
+|-----------|---------------|------------|------------------|---------------------|
+| 26.2 (Docker default) | 0.19.3 | `0.156.0+26.2` | 2.12.0 | `~26.2` |
+| 26.3 | 0.19.3 | `0.165.0+26.3` | 2.12.0 | `~26.3` |
+| 26.4 | 0.20.1 | `0.169.4+26.4` | 2.13.0 | `26.4` |
+| 26.4.1 | 0.20.1 | `0.170.1+26.4.1` | 2.13.0 | `26.4.1` |
 
-The Fabric backend builds separately for **26.2** and **26.3** from the same
-sources. Each JAR declares its own Minecraft minor line (`~26.2` or `~26.3`) and
-matching Fabric API minimum. Use the matching JAR and API on every backend;
-this does not establish mixed-version client/proxy interoperability. Docker
-continues to build and install **26.2** by default; its behavior is unchanged.
+**26.4 and 26.4.1 use different network protocols.** Choose the exact JAR for
+the server and use Velocity **4.4.1 build 1** for manual installs. That build
+recognizes all four protocols. The plugin compiles against Velocity API 4.0.0.
+The supplied Docker image still pairs Minecraft 26.2 with Velocity 4.0.0.
 
-**Mappings note:** the current MC line (26.x) ships with Mojang's official
-mappings baked into the game jar. There is no yarn for these targets and no separate
-mappings artifact — Loom auto-detects this. Do not add a `mappings` block.
+Gradle 9.9.4 and Fabric Loom 1.20.2 compile the shared sources against the
+official game JAR for each target. These versions need no separate mappings.
 
 ## Releases and verification
 
-As checked on **2026-10-24**, this repository has no published GitHub Releases.
-The build workflow now checks both Minecraft targets and uploads build/test
-artifacts on pushes and pull requests. It does not publish releases, and a local
-successful build is not evidence that GitHub Actions has run. Build the current
-`codex/development` branch locally using the commands below. Version `0.1.0` in
-artifact names is the project build version, not evidence of a published release.
-Changes reach `main` through review of a `codex/development` pull request.
+The build workflow checks each Minecraft target on pushes and pull requests
+and uploads build and test artifacts. It does not publish releases. Version
+`0.1.0` in artifact names is the project build version. Changes reach `main`
+through review of a `codex/development` pull request.
 
 ### Verification status
 
-[Recorded validation](docs/BUG_FIX_VALIDATION.md) reports an earlier Java build,
-automated regressions, disposable executor/storage fixtures, and a disposable
-Minecraft 26.2 backend reset smoke test. Those records are distinct from checks
-run for this change. The current [dual-target validation](docs/FABRIC_COMPATIBILITY.md)
-records local builds, JUnit/JAR checks and EULA-gated loading for both targets;
-it is not a CI result. Production
-deployment, live multiplayer transfers, death-screen respawn, and client display
-remain unverified; the storage fixture is not a real Docker recreation test.
+[Fabric compatibility checks](docs/FABRIC_COMPATIBILITY.md) cover local builds,
+JUnit tests, headless GameTests with an embedded player, and a separate Velocity
+startup check. [Earlier validation](docs/BUG_FIX_VALIDATION.md) includes a
+disposable 26.2 reset smoke test. Production deployment, live multiplayer
+transfers, death-screen respawn on a connected client and client display remain
+unverified.
 
 ## Building
 
@@ -99,18 +90,19 @@ shell reset executor on disposable fixtures, so `jq` is required for tests too.
 ```sh
 # Default 26.2 (also used by Docker):
 ./gradlew --no-daemon --max-workers=1 build
-# 26.3; selects Fabric API 0.165.0+26.3 automatically:
-./gradlew --no-daemon --max-workers=1 -Pminecraft_version=26.3 build
-# Build and verify installable JAR metadata and nested FabricProxy-Lite:
+# Select another target directly, for example 26.4:
+./gradlew --no-daemon --max-workers=1 -Pminecraft_version=26.4 build
+# Build and check the installable JAR and nested FabricProxy-Lite for each target:
 bash scripts/package_target.sh 26.2
 bash scripts/package_target.sh 26.3
+bash scripts/package_target.sh 26.4
+bash scripts/package_target.sh 26.4.1
 ```
 
-Run target builds sequentially in the same checkout. Fabric 26.3 outputs and test
-reports are isolated under `fabric-mod/build/26.3/`; 26.2 retains `fabric-mod/build/`.
-Unsupported targets and mismatched explicit `fabric_api_version` overrides fail
-configuration. See [dual-target validation](docs/FABRIC_COMPATIBILITY.md) for
-metadata/API evidence and the limits of automated validation.
+Run builds sequentially in one checkout. The default 26.2 outputs remain in
+`fabric-mod/build/`. Other targets use `fabric-mod/build/<version>/` for both
+artifacts and test reports. Unsupported targets and mismatched overrides of
+`fabric_api_version`, `loader_version` or `fabricproxy_lite_version` fail configuration.
 
 Additional container configuration and storage checks (Python 3.11+ and PyYAML
 are required for the proxy configuration check):
@@ -128,6 +120,8 @@ Outputs:
 |----------|------|
 | Fabric mod for 26.2 (bundles FabricProxy-Lite) | `fabric-mod/build/libs/fabric-mod-0.1.0.jar` |
 | Fabric mod for 26.3 (bundles FabricProxy-Lite) | `fabric-mod/build/26.3/libs/fabric-mod-mc26.3-0.1.0.jar` |
+| Fabric mod for 26.4 (bundles FabricProxy-Lite) | `fabric-mod/build/26.4/libs/fabric-mod-mc26.4-0.1.0.jar` |
+| Fabric mod for 26.4.1 (bundles FabricProxy-Lite) | `fabric-mod/build/26.4.1/libs/fabric-mod-mc26.4.1-0.1.0.jar` |
 | Velocity plugin | `velocity-plugin/build/libs/velocity-plugin-0.1.0.jar` |
 
 ## Setup
@@ -136,11 +130,9 @@ Outputs:
 
 For **each** backend server, in its own directory:
 
-1. Set up a Fabric server for MC 26.2 or 26.3 (build pin: loader 0.19.3), Java 25.
-2. Install the matching Fabric API in `mods/`: `0.156.0+26.2` with
-   `fabric-mod-0.1.0.jar` for 26.2, or `0.165.0+26.3` with
-   `fabric-mod-mc26.3-0.1.0.jar` for 26.3. Only FabricProxy-Lite is bundled inside
-   the Linked Hardcore jar; it needs no separate install. Fabric API is not bundled.
+1. Set up a Fabric server with Java 25 and the Loader from the [version matrix](#version-matrix).
+2. Install the matching Fabric API and Linked Hardcore JAR in `mods/`. Remove any
+   previous Linked Hardcore JAR. FabricProxy-Lite is bundled and needs no separate install.
 3. Set `online-mode=false` in `server.properties`.
 4. Launch once. It will generate:
    - `config/FabricProxy-Lite.toml`
@@ -157,7 +149,7 @@ For **each** backend server, in its own directory:
 
 ### 2. Install the Velocity plugin (the proxy)
 
-1. Run a Velocity 4.0.0 proxy (Java 25), and configure both backends in
+1. Run a Velocity 4.4.1 build 1 proxy (Java 25), and configure both backends in
    `velocity.toml`:
    ```toml
    # Top-level settings, before any [table] header:
@@ -217,13 +209,13 @@ Recommended ports (all on `127.0.0.1`):
 
 1. Build (`./gradlew --no-daemon --max-workers=1 build`), then make three directories:
    `dev-proxy/`, `dev-a/`, `dev-b/`.
-2. **Proxy:** download Velocity 4.0.0, put it in `dev-proxy/velocity.jar`, drop
+2. **Proxy:** download Velocity 4.4.1 build 1, put it in `dev-proxy/velocity.jar`, drop
    `velocity-plugin-0.1.0.jar` into `dev-proxy/plugins/`, and create
    `dev-proxy/plugins/linkedhardcore/config.json` with
    `statusFile` paths pointing at `dev-a/...` and `dev-b/...`. Run once to
    generate `velocity.toml`, then set ports 25566/25567, `modern` forwarding, and
    a secret.
-3. **Servers:** install a Fabric server (MC 26.2) in `dev-a/` and another in
+3. **Servers:** for this default 26.2 example, install a Fabric server in `dev-a/` and another in
    `dev-b/`. Install Fabric API `0.156.0+26.2` and `fabric-mod-0.1.0.jar`
    into each `mods/`. Set
    `online-mode=false` and the server ports (25566/25567). Launch once, set the

@@ -1,9 +1,88 @@
-# Fabric 26.2 and 26.3 compatibility validation
+# Fabric compatibility validation
+
+## 26.4 and 26.4.1 ports, 2026-12-27
+
+These ports retain the 26.2 default, 26.3 support and durable death delivery
+from `f8c4b65`. The same production Java sources and Velocity plugin work across
+the build matrix. The [installation table](../README.md#version-matrix) lists
+the matching dependencies. The new JARs have exact Minecraft predicates so that
+one cannot load in place of the other.
+
+### Release evidence
+
+Mojang's [manifest](https://piston-meta.mojang.com/mc/game/version_manifest_v2.json)
+identifies both versions as releases for Java 25. Server downloads matched the
+SHA-1 values below. The game JARs report different protocol numbers.
+
+| Game metadata | Protocol | Server SHA-1 | Fabric API release |
+|---------------|---------:|--------------|--------------------|
+| [26.4](https://piston-meta.mojang.com/v1/packages/939140a66838424aa7b3e2e2457bdfba2577f29c/26.4.json) | 778 | `61082a6d523bb729ae1e775a0c3c74bdee576c27` | [0.169.4+26.4](https://modrinth.com/mod/fabric-api/version/7GNp109z) |
+| [26.4.1](https://piston-meta.mojang.com/v1/packages/2e78ccd27d8b41f8450ba452a9d47689ee544578/26.4.1.json) | 779 | `20079a472e74225dc17f924ae69eb7710b372f58` | [0.170.1+26.4.1](https://modrinth.com/mod/fabric-api/version/PBs6hru1) |
+
+Both [Fabric Maven](https://maven.fabricmc.net/net/fabricmc/fabric-api/fabric-api/maven-metadata.xml)
+API JARs matched their published release hashes. Both declare Loader `>=0.20.0`,
+Java `>=25` and Minecraft `~26.4-`. [FabricProxy-Lite 2.13.0](https://modrinth.com/mod/fabricproxy-lite/version/ghr5GlmJ)
+requires Loader `>=0.20.1`, API `>=0.169.2+26.4` and Minecraft `>=26.4`.
+Fabric lists Loader 0.20.1 as stable for both
+[26.4](https://meta.fabricmc.net/v2/versions/loader/26.4) and
+[26.4.1](https://meta.fabricmc.net/v2/versions/loader/26.4.1).
+Loom warns about the leading `v` in Modrinth's Maven coordinates. The embedded
+forwarders match the published SHA-512 hashes for 2.12.0 and 2.13.0 and declare
+numeric versions in their own metadata.
+
+Loom 1.17.21 failed parsing Minecraft 26.4's LWJGL version `3.4.3-mojang`.
+The build uses [Loom 1.20.2](https://maven.fabricmc.net/net/fabricmc/fabric-loom/1.20.2/fabric-loom-1.20.2.module)
+and Gradle 9.9.4. The wrapper pins the distribution SHA-256.
+
+### Local checks
+
+The package script runs Gradle with one worker and checks the installable JAR.
+Run the [build commands](../README.md#building) sequentially. Local validation
+used OpenJDK 25.0.5.1 and a private Gradle cache.
+
+| Target | Fabric JUnit | JAR checks | Headless mod GameTests | Fabric JAR SHA-256 |
+|--------|-------------:|-----------:|-----------------------:|--------------------|
+| 26.2 | 33 | 5 | 3 | `17363c2724b23ed846b7756846512a13a130f814369f1e1fe24f0bdd22c0c4dc` |
+| 26.3 | 33 | 5 | 3 | `0fc22e856df80b7a3f18304064e66b7df82c70b4869704c61235a8617c6eb1b5` |
+| 26.4 | 33 | 5 | 3 | `7de4425e819bbfa7dbeef09baf836e4afaa689850a6aecbd6cdc3b348304d3f5` |
+| 26.4.1 | 33 | 5 | 3 | `e8dfb3b6fa423c4719585662c3ac6dad174ec557e9ccf625d9d588ee4332ce1a` |
+
+All listed checks passed. The shared Velocity suite passed 73 tests and
+Gradle reused that result across targets. Both shell fixtures and all three
+Python container checks passed. The JAR checker rejected all 12 incorrect
+pairings of the four targets. Gradle rejected 26.4.2 and mismatched 26.4
+overrides for the Loader, API and bundled forwarder. JUnit checked the
+predicates against the actual game on
+the classpath, exercised Velocity messages against Minecraft's scoreboard and
+verified the waiting, spectator and transfer-ready sequence.
+
+Fabric Installer 2.0.1 created disposable server installations with the
+packaged JARs and matching external Fabric API. Each ordinary launch initialized
+the mod and stopped at the EULA prompt with no world. Separate headless
+GameTest runs used disposable worlds and the Fabric GameTest API from each
+matching API POM. The local fixture covered an embedded player's death, durable
+outbox deduplication, vanilla respawn, spectator waiting, one transfer signal
+and return to survival. It also checked the sidebar, timer, stale score cleanup
+and a byte-for-byte payload round trip. The counts exclude vanilla's control
+test. These extra fixtures and reports are local under `.test-server/compat/`
+and are outside the CI workflow.
+
+[Velocity 4.4.1 build 1](https://fill.papermc.io/v3/projects/velocity/versions/4.4.1/builds)
+matched PaperMC's stable build SHA-256. Its protocol table includes 776 through
+779. A disposable loopback proxy loaded the plugin, initialized two unavailable
+test backends, answered `lh status` and shut down cleanly. Velocity 4.0.0's
+protocol table ends at 26.2. The existing Docker image remains pinned to that
+pair.
+
+No live servers, real client joins, end-to-end proxy transfers, Docker
+deployments or release workflows were exercised.
+
+## Historical validation for 26.2 and 26.3, 2026-10-24
 
 Validated locally on 2026-10-24 with the exported JDK 25.0.5+8. This extends
 `1cfea6be9fe04cc2b24765b33ec333382f936a21` on `codex/development`.
 
-## Targets and source evidence
+### Targets and source evidence
 
 | Minecraft | Fabric API | Loader | Java | Artifact Minecraft predicate |
 |-----------|------------|--------|------|------------------------------|
@@ -37,7 +116,7 @@ No production Java, Velocity, protocol, FabricProxy-Lite, or Docker change was
 required. Bundled FabricProxy-Lite 2.12.0 declares Minecraft `>=26.1`, Loader
 `>=0.18.5`, API `>=0.144.3+26.1`, and Java `>=25`.
 
-## Regression sequence and results
+### Regression sequence and results
 
 Before implementation, `scripts/check_fabric_jar.py` ran against the existing
 built JAR: the 26.3 contract failed its Minecraft predicate and API minimum
@@ -82,7 +161,7 @@ directories. Gradle configuration also correctly rejected unsupported target
 26.4 and a 26.3 target paired explicitly with API 0.156.0+26.2. Shell syntax,
 workflow YAML parsing and `git diff --check` passed.
 
-## Installable artifacts and EULA-gated loading
+### Installable artifacts and EULA-gated loading
 
 | Artifact | SHA-256 |
 |----------|---------|
