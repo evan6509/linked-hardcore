@@ -25,7 +25,7 @@ source world in survival.
 | Countdown | On proxy restart, return to waiting and replay preparation. If everybody is offline, commit a verified fresh destination without requiring a plugin-message carrier. An unavailable reservation is released so another fresh destination can be selected. |
 | Connecting | On restart, enter recovery and retain the exact reserved destination generation; players may already have entered it. |
 | Recovering | Preserve worlds while players remain connected. Once all configured backends are empty, finish the handoff to the reserved generation when its heartbeat is healthy. |
-| Committing | Restore the matching current-world pointer, start the same timer run ID idempotently, and persist source-reset cleanup. |
+| Committing | Restore the accepted counter even if its separate store is unavailable. Retain the journal and retry until the counter is durable, then start the same timer run ID idempotently and persist source-reset cleanup. |
 
 The timer checkpoint also carries the run ID. Replaying a commit for that same ID
 preserves elapsed time. If the timer file belongs to the previous source run, the
@@ -51,6 +51,17 @@ The first arrival receives counters through its active `ServerConnection` after
 registered carrier. WAIT/PREPARE respawns a dead player through Minecraft's vanilla
 `PERFORM_RESPAWN` handler, then spectates the replacement entity. Iteration uses a
 snapshot because respawn replaces the player in the server's player list.
+
+## Backend death-report recovery
+
+The backend's `config/linkedhardcore/death-outbox.json` survives ordinary restarts
+and executor world replacement. A companion completion latch is saved only after
+its death intent commits. Restart replays that exact UUID/generation report when
+a player connection is available; ACK loss is safe across proxy restart because
+the accepted transfer and counter record were checkpointed before ACK. Retired
+backend reports are quarantined, and unscoped legacy wire deaths are refused.
+See [protocol durability and upgrade rules](PROTOCOL.md#failure-model-and-upgrade),
+including process-crash versus power-loss limits and legacy Manhunt latch recovery.
 
 ## Container persistence and upgrade
 
@@ -85,7 +96,7 @@ already-used world.
 ```sh
 bash docker/tests/proxy_persistence_test.sh
 bash docker/tests/reset_contract_test.sh
-./gradlew build
+./gradlew --no-daemon --max-workers=1 build
 ```
 
 The storage fixture models replacement of the image directory while retaining the

@@ -33,15 +33,28 @@ public final class LinkedHardcoreMod implements DedicatedServerModInitializer {
 
     private static final Logger LOGGER = LoggerFactory.getLogger("linkedhardcore");
 
+    private static ProxyMessenger messenger;
+
+    /** Durable companion seam. Failure must prevent the caller's completion commit. */
+    public static String preparePlayerDeath(java.util.UUID player) {
+        if (messenger == null) throw new IllegalStateException("Linked Hardcore messenger is not initialized");
+        return messenger.preparePlayerDeath(player).generationId();
+    }
+
+    public static String currentDeathGeneration() {
+        if (messenger == null) throw new IllegalStateException("Linked Hardcore messenger is not initialized");
+        return messenger.currentGenerationId();
+    }
+
     @Override
     public void onInitializeServer() {
         ModConfig config = ModConfig.load();
         LOGGER.info("[linkedhardcore] Initializing for server '{}'", config.serverId());
 
-        ProxyMessenger messenger = new ProxyMessenger(config);
+        StatusFileWriter statusWriter = new StatusFileWriter(config);
+        messenger = new ProxyMessenger(config, statusWriter::generationId);
         TransferCountdown transferCountdown = new TransferCountdown(config, messenger);
         messenger.setTransferCountdown(transferCountdown);
-        StatusFileWriter statusWriter = new StatusFileWriter(config);
 
         messenger.register();
         new PlayerDeathListener(messenger).register();
@@ -65,10 +78,10 @@ public final class LinkedHardcoreMod implements DedicatedServerModInitializer {
             writeCurrentStatus(server, statusWriter);
         });
 
-        // Per-tick: warn on un-acked deaths, advance the transfer countdown, and
+        // Per-tick: retry unacknowledged deaths, advance the transfer countdown, and
         // refresh the liveness heartbeat every second.
         ServerTickEvents.END_SERVER_TICK.register(server -> {
-            messenger.checkPendingAcks();
+            messenger.checkPendingAcks(server);
             transferCountdown.tick(server);
             if (++statusHeartbeatTicks[0] >= 20) {
                 statusHeartbeatTicks[0] = 0;

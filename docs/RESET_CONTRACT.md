@@ -7,6 +7,7 @@ resettable world directories.
 
 | File | Owner | Purpose |
 |------|-------|---------|
+| `death-outbox.json` | Fabric | Durable death intents/ACK removals; preserve across boot and reset |
 | `world-generation.json` | Executor creates; Fabric records use | Persistent world identity and first-use latch |
 | `status.json` | Fabric | Fresh heartbeat, real player count, boot and world identities |
 | `reset.pending.json` | Proxy | Durable expected reset, retained until verified completion |
@@ -96,6 +97,15 @@ heartbeat cannot cancel the latch during this gap, while the backend is unavaila
 or after a proxy restart. Failed request publication is retried with the same ID.
 A conflicting or malformed durable expectation prevents readiness.
 
+If a backend restarts between identity capture and request publication, the proxy
+may rebind only `previousBootId` to its replacement boot. This requires a fresh,
+empty `resetting` heartbeat for the same previous generation, an empty proxy-side
+backend, and pending/request files agreeing on every field except the boot ID.
+The request ID, previous generation, and request time stay unchanged. The pending
+expectation is written first; interrupted request publication is retried with that
+same reset identity. Changed worlds, occupied or stale backends, and conflicting
+requests never qualify. The executor still requires an exact boot match.
+
 ## Executor sequence
 
 1. Require a schema-2 request for this backend. Before stopping a running JVM,
@@ -103,7 +113,8 @@ A conflicting or malformed durable expectation prevents readiness.
    previous generation and boot identities. Never wipe a running occupied world.
 2. Stop the JVM and wait for it to exit.
 3. Delete `world/`, `world_nether/`, `world_the_end/`, `playerdata/`, `stats/`, and
-   `advancements/`. Preserve `config/linkedhardcore/` and the proxy's persisted state.
+   `advancements/`. Preserve `config/linkedhardcore/`, including `death-outbox.json`,
+   and the proxy's persisted state. Retired death reports remain quarantined by generation.
 4. Atomically write `world-generation.json` with `used: false` and both identity
    fields equal to the request ID. Remove the previous `status.json`, then remove
    `reset.request.json`. **Retain `reset.pending.json`.**
@@ -145,7 +156,7 @@ identity and durable expectation, and expose equivalent verified completion.
 ## Isolated validation
 
 ```sh
-./gradlew clean build
+./gradlew --no-daemon --max-workers=1 build
 bash docker/tests/reset_contract_test.sh
 bash docker/tests/proxy_persistence_test.sh
 # Requires an already cached Fabric installation; creates a disposable localhost backend:
@@ -153,8 +164,9 @@ python3 scripts/reset_smoke.py --runtime /path/to/cached/fabric-install
 ```
 
 The smoke test checks ordinary restart preservation, heartbeat freshness after
-65 empty seconds, the actual executor wipe, sentinel removal, a new boot/generation,
-and a changed Minecraft-generated seed. It models prior world use with the JVM
-stopped. Unit tests cover player-arrival use persistence, A-to-B-to-new-A routing,
+65 empty seconds, a killed disposable JVM and recovery with a pending death/no
+carrier, outbox preservation through the actual executor wipe, sentinel removal,
+a new boot/generation, and a changed Minecraft-generated seed. It models prior
+world use with the JVM stopped. Unit tests cover player-arrival use persistence, A-to-B-to-new-A routing,
 pending-reset races, stale completion, reconnect routing, and concurrent writes.
 These checks do not substitute for an in-game player transfer test.

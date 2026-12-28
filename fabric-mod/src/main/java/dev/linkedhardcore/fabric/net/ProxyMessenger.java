@@ -12,9 +12,12 @@ import net.minecraft.server.level.ServerPlayer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.nio.file.Path;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 
 /**
  * Handles all communication with the Velocity proxy over the
@@ -29,9 +32,9 @@ import java.util.concurrent.ConcurrentHashMap;
  *
  * <p><b>Reliability:</b> {@code ServerPlayNetworking#send} does NOT verify the
  * receiving side declared the channel — a misconfigured channel fails silently.
- * To avoid debugging a black hole, every PLAYER_DIED is tracked as pending; if
- * the proxy doesn't ACK within {@code ackTimeoutSeconds}, we log a warning naming
- * the likely misconfiguration. This single round-trip proves both directions:
+ * Every world-scoped death stays pending until its matching ACK. After
+ * {@code ackTimeoutSeconds}, retry the same event over a current player connection.
+ * This round-trip proves both directions:
  * mod-&gt;proxy (payload registered here, channel registered on the proxy) and
  * proxy-&gt;mod (receiver registered here, proxy send).
  */
@@ -40,11 +43,25 @@ public final class ProxyMessenger implements TransferReadyNotifier {
     private static final Logger LOGGER = LoggerFactory.getLogger("linkedhardcore");
 
     private final ModConfig config;
-    private final Map<UUID, Long> pendingAcks = new ConcurrentHashMap<>();
+    private final Supplier<String> generationId;
+    private final LongSupplier clock;
+    private final DeathOutbox outbox;
+    private final Map<DeathOutbox.Death, Long> lastSent = new ConcurrentHashMap<>();
     private volatile TransferCountdown transferCountdown;
 
-    public ProxyMessenger(ModConfig config) {
+    public ProxyMessenger(ModConfig config, Supplier<String> generationId) {
+        this(config, generationId, System::currentTimeMillis, ModConfig.CONFIG_DIR.resolve("death-outbox.json"));
+    }
+
+    ProxyMessenger(ModConfig config, Supplier<String> generationId, LongSupplier clock) {
+        this(config, generationId, clock, ModConfig.CONFIG_DIR.resolve("death-outbox.json"));
+    }
+
+    public ProxyMessenger(ModConfig config, Supplier<String> generationId, LongSupplier clock, Path outboxFile) {
         this.config = config;
+        this.generationId = generationId;
+        this.clock = clock;
+        this.outbox = new DeathOutbox(outboxFile, config.serverId());
     }
 
     /**
@@ -77,10 +94,24 @@ public final class ProxyMessenger implements TransferReadyNotifier {
      * ACK entry is our failure detector.
      */
     public void sendPlayerDied(ServerPlayer player) {
-        byte[] frame = Protocol.encodePlayerDied(player.getUUID());
-        pendingAcks.put(player.getUUID(), System.currentTimeMillis());
-        ServerPlayNetworking.send(player, new LinkedHardcorePayload(frame));
+        DeathOutbox.Death death = preparePlayerDeath(player.getUUID());
+        sendDeath(player, death);
         LOGGER.info("[linkedhardcore] PLAYER_DIED sent for {}", player.getName().getString());
+    }
+
+    /** Companion API: commit the exact report before persisting its completion latch. No send. */
+    public DeathOutbox.Death preparePlayerDeath(UUID player) {
+        return outbox.prepare(player, generationId.get());
+    }
+
+    public String currentGenerationId() {
+        return generationId.get();
+    }
+
+    private void sendDeath(ServerPlayer carrier, DeathOutbox.Death death) {
+        lastSent.put(death, clock.getAsLong());
+        ServerPlayNetworking.send(carrier, new LinkedHardcorePayload(
+            Protocol.encodePlayerDied(death.playerUuid(), death.generationId())));
     }
 
     /**
@@ -88,7 +119,7 @@ public final class ProxyMessenger implements TransferReadyNotifier {
      * everyone to the other backend.
      *
      * <p>Best-effort: requires at least one connected player to carry the frame.
-     * If nobody is connected, the proxy's transfer never fires.
+     * Without a carrier, the proxy progresses offline handoffs through polling.
      */
     @Override
     public void notifyTransferReady(MinecraftServer server) {
@@ -119,32 +150,37 @@ public final class ProxyMessenger implements TransferReadyNotifier {
     }
 
     /**
-     * Called on each server tick: warns once per un-acked PLAYER_DIED after the
-     * configured timeout, then drops the entry so the warning isn't spammed.
+     * Retry expired deaths on a current connection. Respawn replaces the original
+     * player entity, and another player can carry the event after a disconnect.
      */
-    public void checkPendingAcks() {
-        long now = System.currentTimeMillis();
+    public void checkPendingAcks(MinecraftServer server) {
+        long now = clock.getAsLong();
         long timeout = config.ackTimeoutSeconds() * 1000L;
-        for (Map.Entry<UUID, Long> entry : pendingAcks.entrySet()) {
-            if (now - entry.getValue() > timeout) {
-                LOGGER.error(
-                    "[linkedhardcore] PLAYER_DIED for {} was never acknowledged by the proxy within {}s. "
-                        + "The channel is likely misconfigured. Check that (1) the Velocity plugin registered '{}' "
-                        + "in its ChannelRegistrar, and (2) this mod registered the payload in "
-                        + "PayloadTypeRegistry clientboundPlay/serveboundPlay.",
-                    entry.getKey(), config.ackTimeoutSeconds(), Protocol.CHANNEL_NAME);
-                pendingAcks.remove(entry.getKey());
-            }
+        String currentGeneration = generationId.get();
+        var pending = outbox.pending();
+        lastSent.keySet().retainAll(pending);
+        for (DeathOutbox.Death death : pending) {
+            // Reset metadata and outbox are outside the world. Keep a retired
+            // generation quarantined; never replay it into its replacement world.
+            if (!death.generationId().equals(currentGeneration)) continue;
+            Long sentAt = lastSent.get(death);
+            if (sentAt != null && now - sentAt <= timeout) continue;
+            var players = server.getPlayerList().getPlayers();
+            ServerPlayer carrier = players.stream().filter(player -> death.playerUuid().equals(player.getUUID()))
+                .findFirst().orElse(players.isEmpty() ? null : players.getFirst());
+            if (carrier != null) sendDeath(carrier, death);
+            // With no carrier, leave both the durable event and immediate retry eligibility intact.
         }
     }
 
-    private void handleInbound(MinecraftServer server, byte[] data) {
+    void handleInbound(MinecraftServer server, byte[] data) {
         Protocol.Inbound msg = Protocol.decode(data);
         if (msg.isAck() && msg.playerUuid() != null) {
-            Long sentAt = pendingAcks.remove(msg.playerUuid());
-            if (sentAt != null) {
-                long rtt = System.currentTimeMillis() - sentAt;
-                LOGGER.info("[linkedhardcore] ACK received for {} (round-trip {}ms)", msg.playerUuid(), rtt);
+            // A legacy ACK or an ACK for a retired world cannot clear an event.
+            if (generationId.get().equals(msg.generationId())
+                && outbox.acknowledge(msg.playerUuid(), msg.generationId())) {
+                lastSent.remove(new DeathOutbox.Death(msg.playerUuid(), msg.generationId()));
+                LOGGER.info("[linkedhardcore] Durable ACK received for {} in {}", msg.playerUuid(), msg.generationId());
             }
             return;
         }
@@ -169,4 +205,5 @@ public final class ProxyMessenger implements TransferReadyNotifier {
         }
         LOGGER.warn("[linkedhardcore] Dropped unrecognized proxy message: opcode=0x{}", Integer.toHexString(msg.opcode()));
     }
+
 }

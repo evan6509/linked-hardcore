@@ -53,7 +53,11 @@ public final class ProxyMessageListener {
 
         Protocol.Inbound msg = decoded.get();
         if (msg.isPlayerDied()) {
-            transferHandler.onPlayerDied(source, msg.playerUuid());
+            if (msg.generationId() == null) {
+                logger.error("[linkedhardcore] Refusing unscoped legacy death from '{}'; upgrade the backend mod", source.getServerInfo().getName());
+                return;
+            }
+            transferHandler.onPlayerDied(source, msg.playerUuid(), msg.generationId());
         } else if (msg.isTransferReady()) {
             transferHandler.onTransferReady(source);
         } else if (msg.isResetComplete()) {
