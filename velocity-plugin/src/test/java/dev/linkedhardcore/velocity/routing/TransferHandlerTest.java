@@ -56,6 +56,8 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 class TransferHandlerTest {
 
+    private final UUID participant = UUID.randomUUID();
+    private final ServerConnection arrival = mock(ServerConnection.class);
     private final ProxyServer proxy = mock(ProxyServer.class);
     private final RegisteredServer alpha = mock(RegisteredServer.class);
     private final RegisteredServer beta = mock(RegisteredServer.class);
@@ -96,6 +98,8 @@ class TransferHandlerTest {
         when(beta.getPlayersConnected()).thenAnswer(ignored -> betaPlayers.get());
         when(gamma.getPlayersConnected()).thenReturn(List.of());
         when(proxy.getAllPlayers()).thenReturn(List.of(player));
+        when(player.getUniqueId()).thenReturn(participant);
+        when(arrival.getServerInfo()).thenReturn(betaInfo);
         when(player.getCurrentServer()).thenReturn(Optional.of(source));
         when(player.getUsername()).thenReturn("test-player");
         when(player.createConnectionRequest(beta)).thenReturn(request);
@@ -122,13 +126,16 @@ class TransferHandlerTest {
         CompletableFuture<ConnectionRequestBuilder.Result> connection = new CompletableFuture<>();
         when(request.connect()).thenReturn(connection);
 
-        handler.onPlayerDied(source, UUID.randomUUID());
-        handler.onTransferReady(source);
+        handler.onPlayerDied(source, UUID.randomUUID(), "world-a");
+        ready();
         connection.complete(mock(ConnectionRequestBuilder.Result.class));
 
         verify(resetSignaller, never()).signalReset(any());
-        assertEquals(ServerState.LIVE, statuses.get("alpha").state());
-        assertEquals(ServerState.READY, statuses.get("beta").state());
+        assertEquals(ServerState.TRANSFERRING, statuses.get("alpha").state());
+        assertEquals(RunAssignment.State.HOLD, assignment("b").state());
+        alphaPlayers.set(List.of());
+        assertTrue(handler.initialServer().isEmpty());
+        verify(resetSignaller, never()).signalReset(any());
         assertEquals(1, endedRuns.get());
         assertEquals(0, newRuns.get());
     }
@@ -139,14 +146,18 @@ class TransferHandlerTest {
         when(request.connect()).thenReturn(connection);
         ConnectionRequestBuilder.Result result = mock(ConnectionRequestBuilder.Result.class);
         when(result.isSuccessful()).thenReturn(true);
+        when(result.getAttemptedConnection()).thenReturn(beta);
 
-        handler.onPlayerDied(source, UUID.randomUUID());
-        handler.onTransferReady(source);
+        handler.onPlayerDied(source, UUID.randomUUID(), "world-a");
+        ready();
         assertEquals(1, endedRuns.get());
         assertEquals(0, newRuns.get());
         alphaPlayers.set(List.of());
+        when(player.getCurrentServer()).thenReturn(Optional.of(arrival));
         connection.complete(result);
 
+        verify(resetSignaller, never()).signalReset(any());
+        retire("a", "boot-a");
         verify(resetSignaller).signalReset(argThat(reset -> reset.serverId().equals("logical-a")
             && reset.previousGenerationId().equals("world-a") && reset.previousBootId().equals("boot-a")));
         assertEquals(ServerState.RESETTING, statuses.get("alpha").state());
@@ -156,8 +167,8 @@ class TransferHandlerTest {
 
     @Test
     void ignoresASecondDeathWhileCountdownIsActive() {
-        handler.onPlayerDied(source, UUID.randomUUID());
-        handler.onPlayerDied(source, UUID.randomUUID());
+        handler.onPlayerDied(source, UUID.randomUUID(), "world-a");
+        handler.onPlayerDied(source, UUID.randomUUID(), "world-a");
 
         // One death-counter snapshot and one PREPARE_TRANSFER frame; the duplicate
         // death must not trigger either frame again.
@@ -172,7 +183,7 @@ class TransferHandlerTest {
     void preparesEveryBackendThatCurrentlyHostsLinkedPlayers() {
         betaPlayers.set(List.of(mock(Player.class)));
 
-        handler.onPlayerDied(source, UUID.randomUUID());
+        handler.onPlayerDied(source, UUID.randomUUID(), "world-a");
 
         // Each occupied source receives a snapshot plus PREPARE_TRANSFER.
         verify(alpha, org.mockito.Mockito.times(2)).sendPluginMessage(any(), any(byte[].class));
@@ -195,24 +206,26 @@ class TransferHandlerTest {
             return null;
         }).when(resetSignaller).signalReset(any());
         completeSuccessfulTransfer();
+        retire("a", "boot-a");
         assertFalse(statuses.get("alpha").is(ServerState.READY));
         handler.onResetComplete("logical-a");
         assertFalse(statuses.get("alpha").is(ServerState.READY));
     }
 
     @Test
-    void usedStandbyIsResetBeforeItCanReceiveANewRun() throws Exception {
+    void usedStandbyWithoutRetirementProofIsNeverReset() throws Exception {
         BackendFixture.publish(directory.resolve("b/config/linkedhardcore"), "logical-b", "used-b", "boot-b", true, 0, null);
         BackendFixture.publish(directory.resolve("c/config/linkedhardcore"), "logical-c", "used-c", "boot-c", true, 0, null);
-        handler.onPlayerDied(source, UUID.randomUUID());
-        verify(resetSignaller).signalReset(argThat(reset -> reset.serverId().equals("logical-b")));
-        handler.onTransferReady(source);
+        handler.onPlayerDied(source, UUID.randomUUID(), "world-a");
+        handler.pollBackends();
+        verify(resetSignaller, never()).signalReset(any());
+        handler.onTransferReady(source, UUID.randomUUID());
         verify(player, never()).createConnectionRequest(any());
     }
 
     @Test
     void durableResetSurvivesUnavailableAndProxyRestart() throws Exception {
-        ResetRequest expected = ResetRequest.create("logical-b", "world-b", "boot-b");
+        ResetRequest expected = ResetRequest.create("logical-b", "world-b", "boot-b", "run-fixture");
         new FileResetSignaller(config, LoggerFactory.getLogger("test")).signalReset(expected);
         Files.delete(directory.resolve("b/config/linkedhardcore/reset.request.json"));
         handler.onServerReady("beta");
@@ -232,7 +245,7 @@ class TransferHandlerTest {
 
     @Test
     void oldCompletionOrSameBootCannotSatisfyANewerReset() throws Exception {
-        ResetRequest expected = ResetRequest.create("logical-b", "world-b", "boot-b");
+        ResetRequest expected = ResetRequest.create("logical-b", "world-b", "boot-b", "run-fixture");
         new FileResetSignaller(config, LoggerFactory.getLogger("test")).signalReset(expected);
         Files.delete(directory.resolve("b/config/linkedhardcore/reset.request.json"));
         BackendFixture.publish(directory.resolve("b/config/linkedhardcore"), "logical-b", "older-reset", "older-boot", false, 0, "older-reset");
@@ -247,7 +260,7 @@ class TransferHandlerTest {
 
     @Test
     void completionIsRejectedWhileRequestFileStillExists() throws Exception {
-        ResetRequest expected = ResetRequest.create("logical-b", "world-b", "boot-b");
+        ResetRequest expected = ResetRequest.create("logical-b", "world-b", "boot-b", "run-fixture");
         new FileResetSignaller(config, LoggerFactory.getLogger("test")).signalReset(expected);
         BackendFixture.publish(directory.resolve("b/config/linkedhardcore"), "logical-b", expected.requestId(), "new-boot", false, 0, expected.requestId());
         handler.onServerReady("beta");
@@ -260,7 +273,7 @@ class TransferHandlerTest {
         handler = new TransferHandler(proxy, config, statuses, resetSignaller, LoggerFactory.getLogger("test"),
             new DeathCounterState(), ignored -> { }, () -> { }, () -> { }, currentWorld);
         BackendFixture.publish(directory.resolve("b/config/linkedhardcore"), "logical-b", "world-b", "boot-b", true, 0, null);
-        handler.onBackendJoined("beta");
+        Files.writeString(currentWorld, new Gson().toJson(Map.of("serverName", "beta", "generationId", "world-b")));
         alphaPlayers.set(List.of());
         BackendFixture.publish(directory.resolve("a/config/linkedhardcore"), "logical-a", "world-a", "boot-a", true, 0, null);
         handler = new TransferHandler(proxy, config, statuses, resetSignaller, LoggerFactory.getLogger("test"),
@@ -273,17 +286,20 @@ class TransferHandlerTest {
     }
 
     @Test
-    void backendJoinLatchesUseAgainstALaggingEmptyHeartbeat() {
-        handler.onBackendJoined("beta");
+    void backendJoinLatchesUseAgainstALaggingEmptyHeartbeat() throws Exception {
+        alphaPlayers.set(List.of());
+        Files.delete(directory.resolve("a/config/linkedhardcore/status.json"));
+        assertEquals(Optional.of(beta), handler.initialServer());
+        assertTrue(handler.onBackendJoined("beta", player));
         handler.onServerReady("beta");
         assertEquals(ServerState.LIVE, statuses.get("beta").state());
     }
 
     @Test
     void unavailableDestinationIsRecheckedWhenCountdownFinishes() throws Exception {
-        handler.onPlayerDied(source, UUID.randomUUID());
+        handler.onPlayerDied(source, UUID.randomUUID(), "world-a");
         Files.delete(directory.resolve("b/config/linkedhardcore/status.json"));
-        handler.onTransferReady(source);
+        ready();
         verify(player, never()).createConnectionRequest(any());
     }
 
@@ -295,18 +311,22 @@ class TransferHandlerTest {
         Files.writeString(directory.resolve("a/world/previous-run"), "old A world");
         ConnectionRequestBuilder.Result success = mock(ConnectionRequestBuilder.Result.class);
         when(success.isSuccessful()).thenReturn(true);
+        when(success.getAttemptedConnection()).thenReturn(beta);
         when(request.connect()).thenAnswer(ignored -> {
             alphaPlayers.set(List.of());
             betaPlayers.set(List.of(player));
+            when(player.getCurrentServer()).thenReturn(Optional.of(arrival));
             return CompletableFuture.completedFuture(success);
         });
-        handler.onPlayerDied(source, UUID.randomUUID());
-        handler.onTransferReady(source);
+        handler.onPlayerDied(source, UUID.randomUUID(), "world-a");
+        ready();
         assertEquals(ServerState.RESETTING, statuses.get("alpha").state());
+        retire("a", "boot-a");
         ResetRequest resetA = new Gson().fromJson(Files.readString(directory.resolve("a/config/linkedhardcore/reset.pending.json")), ResetRequest.class);
         BackendFixture.publish(directory.resolve("a/config/linkedhardcore"), "logical-a", "world-a", "boot-a", false, 0, null);
         handler.onResetComplete("logical-a");
         assertFalse(statuses.get("alpha").is(ServerState.READY));
+        evidence("a", "boot-a");
         runFixtureExecutor("a", "logical-a");
         assertFalse(Files.exists(directory.resolve("a/world/previous-run")));
         BackendFixture.publish(directory.resolve("a/config/linkedhardcore"), "logical-a", resetA.requestId(), "new-boot-a", false, 0, resetA.requestId());
@@ -326,25 +346,30 @@ class TransferHandlerTest {
         when(returnRequest.connect()).thenAnswer(ignored -> {
             betaPlayers.set(List.of());
             alphaPlayers.set(List.of(player));
+            when(success.getAttemptedConnection()).thenReturn(alpha);
+            when(player.getCurrentServer()).thenReturn(Optional.of(source));
             return CompletableFuture.completedFuture(success);
         });
-        handler.onPlayerDied(sourceB, UUID.randomUUID());
-        handler.onTransferReady(sourceB);
+        handler.onPlayerDied(sourceB, UUID.randomUUID(), "world-b");
+        handler.onTransferReady(sourceB, assignment("b").transferToken());
+        retire("b", "boot-b");
         verify(player).createConnectionRequest(alpha);
         assertEquals(ServerState.LIVE, statuses.get("alpha").state());
         assertEquals(ServerState.RESETTING, statuses.get("beta").state());
+        evidence("b", "boot-b");
         runFixtureExecutor("b", "logical-b");
         assertFalse(Files.exists(directory.resolve("b/world/previous-run")));
     }
 
     @Test
     void conflictingDurableExpectationCannotBeRemovedByAnOldCompletion() throws Exception {
-        ResetRequest old = ResetRequest.create("logical-b", "world-b", "boot-b");
+        ResetRequest old = ResetRequest.create("logical-b", "world-b", "boot-b", "run-fixture");
         FileResetSignaller signaller = new FileResetSignaller(config, LoggerFactory.getLogger("test"));
         signaller.signalReset(old);
         handler.onServerReady("beta");
-        ResetRequest newer = ResetRequest.create("logical-b", "world-b", "boot-b");
-        signaller.signalReset(newer);
+        ResetRequest newer = ResetRequest.create("logical-b", "world-b", "boot-b", "run-fixture");
+        assertThrows(java.io.IOException.class, () -> signaller.signalReset(newer));
+        Files.writeString(directory.resolve("b/config/linkedhardcore/reset.pending.json"), new Gson().toJson(newer));
         Files.delete(directory.resolve("b/config/linkedhardcore/reset.request.json"));
         BackendFixture.publish(directory.resolve("b/config/linkedhardcore"), "logical-b", old.requestId(), "new-boot", false, 0, old.requestId());
         handler.onResetComplete("logical-b");
@@ -368,7 +393,7 @@ class TransferHandlerTest {
         Path lifecycle = directory.resolve("current-world.json");
         handler = durableHandler(lifecycle, new DeathCounterState(), resetSignaller);
         assertEquals(Optional.of(alpha), handler.initialServer());
-        handler.onPlayerDied(source, UUID.randomUUID());
+        handler.onPlayerDied(source, UUID.randomUUID(), "world-a");
         alphaPlayers.set(List.of());
         // The joining player may already exist on the proxy while not on any backend.
         assertEquals(Optional.of(beta), handler.initialServer());
@@ -387,7 +412,7 @@ class TransferHandlerTest {
         handler.initialServer();
         Files.delete(directory.resolve("b/config/linkedhardcore/status.json"));
         Files.delete(directory.resolve("c/config/linkedhardcore/status.json"));
-        handler.onPlayerDied(source, deceased);
+        handler.onPlayerDied(source, deceased, "world-a");
         alphaPlayers.set(List.of());
         DeathCounterState restoredCounters = new DeathCounterState();
         handler = durableHandler(lifecycle, restoredCounters, new FileResetSignaller(config, LoggerFactory.getLogger("test")));
@@ -404,7 +429,7 @@ class TransferHandlerTest {
         Path lifecycle = directory.resolve("current-world.json");
         handler = durableHandler(lifecycle, new DeathCounterState(), resetSignaller);
         handler.initialServer();
-        handler.onPlayerDied(source, UUID.randomUUID());
+        handler.onPlayerDied(source, UUID.randomUUID(), "world-a");
         assertEquals("COUNTDOWN", new Gson().fromJson(Files.readString(lifecycle), com.google.gson.JsonObject.class)
             .getAsJsonObject("pendingTransfer").get("phase").getAsString());
         alphaPlayers.set(List.of());
@@ -419,11 +444,16 @@ class TransferHandlerTest {
         handler = durableHandler(lifecycle, new DeathCounterState(), resetSignaller);
         handler.initialServer();
         when(request.connect()).thenReturn(new CompletableFuture<>());
-        handler.onPlayerDied(source, UUID.randomUUID());
-        handler.onTransferReady(source);
+        handler.onPlayerDied(source, UUID.randomUUID(), "world-a");
+        ready();
         alphaPlayers.set(List.of());
         BackendFixture.publish(directory.resolve("b/config/linkedhardcore"), "logical-b", "world-b", "boot-b", true, 0, null);
         handler = durableHandler(lifecycle, new DeathCounterState(), resetSignaller);
+        assertTrue(handler.initialServer().isEmpty());
+        when(player.getCurrentServer()).thenReturn(Optional.empty());
+        assertEquals(Optional.of(beta), handler.connectionServer(player, "alpha"));
+        assertFalse(handler.onBackendJoined("beta", mock(Player.class)));
+        assertTrue(handler.onBackendJoined("beta", player));
         assertEquals(Optional.of(beta), handler.initialServer());
         assertEquals(1, newRuns.get());
     }
@@ -436,6 +466,7 @@ class TransferHandlerTest {
         handler = durableHandler(lifecycle, new DeathCounterState(), resetSignaller);
         handler.initialServer();
         completeSuccessfulTransfer();
+        retire("a", "boot-a");
         var saved = new Gson().fromJson(Files.readString(lifecycle), com.google.gson.JsonObject.class);
         assertEquals("world-a", saved.getAsJsonObject("resetAfterTransfer").get("alpha").getAsString());
         handler = durableHandler(lifecycle, new DeathCounterState(), new FileResetSignaller(config, LoggerFactory.getLogger("test")));
@@ -454,13 +485,13 @@ class TransferHandlerTest {
     @Test
     void anotherConnectingPlayerIsAdmittedDuringTheFirstArrivalsUseCheckpoint() throws Exception {
         when(request.connect()).thenReturn(new CompletableFuture<>());
-        handler.onPlayerDied(source, UUID.randomUUID());
-        handler.onTransferReady(source);
+        handler.onPlayerDied(source, UUID.randomUUID(), "world-a");
+        ready();
         Path metadata = directory.resolve("b/config/linkedhardcore/world-generation.json");
         var world = new Gson().fromJson(Files.readString(metadata), com.google.gson.JsonObject.class);
         world.addProperty("used", true);
         Files.writeString(metadata, world.toString());
-        assertEquals(Optional.of(beta), handler.connectionServer(false, "beta"));
+        assertEquals(Optional.of(beta), handler.connectionServer(player, "beta"));
     }
 
     @Test
@@ -468,7 +499,7 @@ class TransferHandlerTest {
         Path lifecycle = directory.resolve("current-world.json");
         handler = durableHandler(lifecycle, new DeathCounterState(), resetSignaller);
         handler.initialServer();
-        handler.onPlayerDied(source, UUID.randomUUID());
+        handler.onPlayerDied(source, UUID.randomUUID(), "world-a");
         Files.delete(directory.resolve("b/config/linkedhardcore/status.json"));
         alphaPlayers.set(List.of());
         assertEquals(Optional.of(gamma), handler.initialServer());
@@ -502,6 +533,7 @@ class TransferHandlerTest {
         assertEquals("beta", saved.get("serverName").getAsString());
         handler = durableHandler(lifecycle, new DeathCounterState(), new FileResetSignaller(config, LoggerFactory.getLogger("test")));
         assertEquals(Optional.of(beta), handler.initialServer());
+        retire("a", "boot-a");
         ResetRequest reset = new Gson().fromJson(Files.readString(directory.resolve("a/config/linkedhardcore/reset.pending.json")), ResetRequest.class);
         assertEquals("logical-a", reset.serverId());
         assertEquals("world-a", reset.previousGenerationId());
@@ -514,7 +546,7 @@ class TransferHandlerTest {
         handler = durableHandler(lifecycle, new DeathCounterState(), resetSignaller);
         handler.initialServer();
         completeSuccessfulTransfer();
-        assertFalse(handler.onBackendJoined("alpha"));
+        assertFalse(handler.onBackendJoined("alpha", player));
         var saved = new Gson().fromJson(Files.readString(lifecycle), com.google.gson.JsonObject.class);
         assertEquals("beta", saved.get("serverName").getAsString());
     }
@@ -526,8 +558,8 @@ class TransferHandlerTest {
         handler.initialServer();
         CompletableFuture<ConnectionRequestBuilder.Result> connection = new CompletableFuture<>();
         when(request.connect()).thenReturn(connection);
-        handler.onPlayerDied(source, UUID.randomUUID());
-        handler.onTransferReady(source);
+        handler.onPlayerDied(source, UUID.randomUUID(), "world-a");
+        ready();
 
         Player latePlayer = mock(Player.class);
         ServerConnection lateConnection = mock(ServerConnection.class);
@@ -546,6 +578,8 @@ class TransferHandlerTest {
         verify(lateConnection, never()).sendPluginMessage(any(), any(byte[].class));
         ConnectionRequestBuilder.Result result = mock(ConnectionRequestBuilder.Result.class);
         when(result.isSuccessful()).thenReturn(true);
+        when(result.getAttemptedConnection()).thenReturn(beta);
+        when(player.getCurrentServer()).thenReturn(Optional.of(arrival));
         connection.complete(result);
         assertEquals(1, newRuns.get());
         assertEquals(ServerState.RESETTING, statuses.get("alpha").state());
@@ -558,12 +592,14 @@ class TransferHandlerTest {
     void sourceArrivalsAreRejectedDuringRecoveryButDestinationArrivalsRemainAllowed() throws Exception {
         CompletableFuture<ConnectionRequestBuilder.Result> connection = new CompletableFuture<>();
         when(request.connect()).thenReturn(connection);
-        handler.onPlayerDied(source, UUID.randomUUID());
-        handler.onTransferReady(source);
+        handler.onPlayerDied(source, UUID.randomUUID(), "world-a");
+        ready();
         connection.complete(mock(ConnectionRequestBuilder.Result.class));
 
-        assertFalse(handler.onBackendJoined("alpha"));
-        assertTrue(handler.onBackendJoined("beta"));
+        assertFalse(handler.onBackendJoined("alpha", player));
+        assertFalse(handler.onBackendJoined("beta", player));
+        assertEquals(Optional.of(beta), handler.connectionServer(player, "beta"));
+        assertTrue(handler.onBackendJoined("beta", player));
         assertEquals(0, newRuns.get());
         verify(resetSignaller, never()).signalReset(any());
     }
@@ -575,13 +611,13 @@ class TransferHandlerTest {
             Files.delete(directory.resolve("b/config/linkedhardcore/status.json"));
             Files.delete(directory.resolve("c/config/linkedhardcore/status.json"));
         }
-        handler.onPlayerDied(source, UUID.randomUUID());
+        handler.onPlayerDied(source, UUID.randomUUID(), "world-a");
         clearInvocations(alpha);
 
-        assertTrue(handler.onBackendJoined("alpha"));
+        assertTrue(handler.onBackendJoined("alpha", player));
         ArgumentCaptor<byte[]> frame = ArgumentCaptor.forClass(byte[].class);
         verify(alpha).sendPluginMessage(any(), frame.capture());
-        assertArrayEquals(waiting ? Protocol.encodeWaitForServer() : Protocol.encodePrepareTransfer(), frame.getValue());
+        assertArrayEquals(waiting ? Protocol.encodeWaitForServer() : Protocol.encodePrepareTransfer(assignment("a").transferToken()), frame.getValue());
     }
 
     @ParameterizedTest
@@ -605,7 +641,7 @@ class TransferHandlerTest {
         Path blocker = lifecycle.resolve("blocker");
         Files.writeString(blocker, "fixture");
         for (int attempt = 0; attempt < 2; attempt++) {
-            assertThrows(IllegalStateException.class, () -> handler.onPlayerDied(source, deceased));
+            assertThrows(IllegalStateException.class, () -> handler.onPlayerDied(source, deceased, "world-a"));
             assertEquals(before, counters.snapshot());
             assertEquals(ServerState.LIVE, statuses.get("alpha").state());
             assertEquals(0, endedRuns.get());
@@ -618,8 +654,8 @@ class TransferHandlerTest {
         Files.delete(blocker);
         Files.delete(lifecycle);
         Files.move(backup, lifecycle);
-        handler.onPlayerDied(source, deceased);
-        handler.onPlayerDied(source, deceased); // A durable duplicate ACK must not count twice.
+        handler.onPlayerDied(source, deceased, "world-a");
+        handler.onPlayerDied(source, deceased, "world-a"); // A durable duplicate ACK must not count twice.
         assertEquals(previousDeaths + 1, counters.count(deceased));
         assertEquals(1, endedRuns.get());
         assertEquals(1, persistedCounters.get());
@@ -699,7 +735,7 @@ class TransferHandlerTest {
         Path lifecycle = directory.resolve("current-world.json");
         handler = durableHandler(lifecycle, new DeathCounterState(), resetSignaller);
         handler.initialServer();
-        handler.onPlayerDied(source, UUID.randomUUID());
+        handler.onPlayerDied(source, UUID.randomUUID(), "world-a");
         String countdown = Files.readString(lifecycle);
         Files.delete(lifecycle);
         Files.createDirectory(lifecycle);
@@ -707,7 +743,7 @@ class TransferHandlerTest {
         if (offline) alphaPlayers.set(List.of());
         assertThrows(IllegalStateException.class, () -> {
             if (offline) handler.initialServer();
-            else handler.onTransferReady(source);
+            else ready();
         });
         // Polling during the outage must keep the transition retryable too.
         assertThrows(IllegalStateException.class, () -> handler.onServerReady("beta"));
@@ -719,9 +755,9 @@ class TransferHandlerTest {
             assertEquals(Optional.of(beta), handler.initialServer());
         } else {
             // Production retries through readiness polling; the countdown response was one-shot.
-            handler.onServerReady("beta");
             when(request.connect()).thenReturn(new CompletableFuture<>());
-            handler.onTransferReady(source);
+            handler.onServerReady("beta");
+            ready();
             verify(player).createConnectionRequest(beta);
         }
     }
@@ -735,8 +771,9 @@ class TransferHandlerTest {
             original.compareAndSet(null, reset);
             // Model the replacement JVM passing its boot request check between
             // the proxy's identity capture and the actual request publication.
-            BackendFixture.publish(directory.resolve("a/config/linkedhardcore"), "logical-a", "world-a", "replacement-boot", true, 0, null);
+            evidence("a", "replacement-boot");
             files.signalReset(reset);
+            evidence("a", "replacement-boot");
             Path status = directory.resolve("a/config/linkedhardcore/status.json");
             var body = new Gson().fromJson(Files.readString(status), com.google.gson.JsonObject.class);
             body.addProperty("state", "resetting");
@@ -744,6 +781,7 @@ class TransferHandlerTest {
             return null;
         }).when(resetSignaller).signalReset(any());
         completeSuccessfulTransfer();
+        retire("a", "boot-a");
         handler.onServerReady("alpha");
         Path resetDir = directory.resolve("a/config/linkedhardcore");
         ResetRequest rebound = new Gson().fromJson(Files.readString(resetDir.resolve("reset.request.json")), ResetRequest.class);
@@ -768,9 +806,12 @@ class TransferHandlerTest {
         doAnswer(invocation -> { files.signalReset(invocation.getArgument(0)); return null; })
             .when(resetSignaller).signalReset(any());
         completeSuccessfulTransfer();
+        retire("a", "boot-a");
         Path resetDir = directory.resolve("a/config/linkedhardcore");
         String original = Files.readString(resetDir.resolve("reset.pending.json"));
-        BackendFixture.publish(resetDir, "logical-a", condition.equals("generation") ? "other-world" : "world-a",
+        evidence("a", "replacement-boot");
+        if (condition.equals("occupied") || condition.equals("generation"))
+            BackendFixture.publish(resetDir, "logical-a", condition.equals("generation") ? "other-world" : "world-a",
             "replacement-boot", true, condition.equals("occupied") ? 1 : 0, null);
         var status = new Gson().fromJson(Files.readString(resetDir.resolve("status.json")), com.google.gson.JsonObject.class);
         status.addProperty("state", "resetting");
@@ -778,7 +819,7 @@ class TransferHandlerTest {
         Files.writeString(resetDir.resolve("status.json"), status.toString());
         if (condition.equals("proxy-occupied")) alphaPlayers.set(List.of(player));
         if (condition.equals("conflict")) Files.writeString(resetDir.resolve("reset.request.json"),
-            new Gson().toJson(ResetRequest.create("logical-a", "world-a", "replacement-boot")));
+            new Gson().toJson(ResetRequest.create("logical-a", "world-a", "replacement-boot", "run-fixture")));
         String requestBefore = Files.readString(resetDir.resolve("reset.request.json"));
         handler.onServerReady("alpha");
         assertEquals(original, Files.readString(resetDir.resolve("reset.pending.json")));
@@ -800,9 +841,10 @@ class TransferHandlerTest {
             return null;
         }).when(resetSignaller).signalReset(any());
         completeSuccessfulTransfer();
+        retire("a", "boot-a");
         Path resetDir = directory.resolve("a/config/linkedhardcore");
         ResetRequest original = new Gson().fromJson(Files.readString(resetDir.resolve("reset.request.json")), ResetRequest.class);
-        BackendFixture.publish(resetDir, "logical-a", "world-a", "replacement-boot", true, 0, null);
+        evidence("a", "replacement-boot");
         var status = new Gson().fromJson(Files.readString(resetDir.resolve("status.json")), com.google.gson.JsonObject.class);
         status.addProperty("state", "resetting");
         Files.writeString(resetDir.resolve("status.json"), status.toString());
@@ -823,7 +865,7 @@ class TransferHandlerTest {
         ConnectionRequestBuilder denied = mock(ConnectionRequestBuilder.class);
         when(joining.createConnectionRequest(beta)).thenReturn(denied);
         when(denied.connect()).thenAnswer(ignored -> {
-            assertEquals(Optional.empty(), handler.connectionServer(true, "beta"));
+            assertEquals(Optional.empty(), handler.connectionServer(joining, "beta"));
             return CompletableFuture.completedFuture(mock(ConnectionRequestBuilder.Result.class));
         });
         completeSuccessfulTransfer();
@@ -848,14 +890,16 @@ class TransferHandlerTest {
         handler = new TransferHandler(proxy, config, statuses, resetSignaller, LoggerFactory.getLogger("test"),
             counters, store::save, endedRuns::incrementAndGet, newRuns::incrementAndGet, lifecycle);
         handler.initialServer();
-        handler.onPlayerDied(source, deceased);
+        handler.onPlayerDied(source, deceased, "world-a");
         when(request.connect()).thenAnswer(ignored -> {
             alphaPlayers.set(List.of());
             ConnectionRequestBuilder.Result result = mock(ConnectionRequestBuilder.Result.class);
             when(result.isSuccessful()).thenReturn(true);
+            when(result.getAttemptedConnection()).thenReturn(beta);
+            when(player.getCurrentServer()).thenReturn(Optional.of(arrival));
             return CompletableFuture.completedFuture(result);
         });
-        handler.onTransferReady(source);
+        ready();
         var journal = new Gson().fromJson(Files.readString(lifecycle), com.google.gson.JsonObject.class)
             .getAsJsonObject("pendingTransfer");
         assertNotNull(journal, "Accepted death must remain journaled until its counter is durable");
@@ -863,13 +907,19 @@ class TransferHandlerTest {
         verify(resetSignaller, never()).signalReset(any());
         if (restartInCommit) {
             counters = new DeathCounterState();
+            DeathCounterState empty = counters;
+            assertThrows(IllegalStateException.class, () -> store.loadInto(empty));
+            Files.delete(counterFile.resolve("blocker"));
+            Files.delete(counterFile);
             store.loadInto(counters);
             handler = new TransferHandler(proxy, config, statuses, resetSignaller, LoggerFactory.getLogger("test"),
                 counters, store::save, endedRuns::incrementAndGet, newRuns::incrementAndGet, lifecycle);
             assertEquals(8, counters.count(deceased));
         }
-        Files.delete(counterFile.resolve("blocker"));
-        Files.delete(counterFile);
+        if (!restartInCommit) {
+            Files.delete(counterFile.resolve("blocker"));
+            Files.delete(counterFile);
+        }
         assertEquals(Optional.of(beta), handler.initialServer());
         DeathCounterState reloaded = new DeathCounterState();
         store.loadInto(reloaded);
@@ -878,15 +928,61 @@ class TransferHandlerTest {
             .has("pendingTransfer"));
     }
 
+    private RunAssignment assignment(String id) {
+        return RunAssignment.read(directory.resolve(id + "/config/linkedhardcore/modifier.json"));
+    }
+
+    private void ready() {
+        handler.onTransferReady(source, assignment("a").transferToken());
+    }
+
+    private void evidence(String id, String boot) throws Exception {
+        RunAssignment retired = assignment(id);
+        assertEquals(RunAssignment.State.RETIRED, retired.state());
+        Path dir = directory.resolve(id + "/config/linkedhardcore");
+        BackendFixture.publish(dir, "logical-" + id, retired.generationId(), boot, true, 0, null);
+        for (String name : List.of("world-generation.json", "status.json")) {
+            Path file = dir.resolve(name);
+            var data = new Gson().fromJson(Files.readString(file), com.google.gson.JsonObject.class);
+            if (name.equals("status.json")) {
+                data.addProperty("retiredRunId", retired.runId());
+                Path requestFile = dir.resolve("reset.request.json");
+                data.addProperty("state", Files.exists(requestFile) ? "resetting" : "live");
+                if (Files.exists(requestFile)) data.addProperty("resettingRequestId",
+                    new Gson().fromJson(Files.readString(requestFile), ResetRequest.class).requestId());
+            } else {
+                data.addProperty("runId", retired.runId());
+                data.addProperty("ended", true);
+            }
+            Files.writeString(file, data.toString());
+        }
+    }
+
+    private void retire(String id, String boot) throws Exception {
+        RunAssignment ended = assignment(id);
+        if (ended.state() == RunAssignment.State.ENDED) {
+            Path world = directory.resolve(id + "/config/linkedhardcore/world-generation.json");
+            var data = new Gson().fromJson(Files.readString(world), com.google.gson.JsonObject.class);
+            data.addProperty("runId", ended.runId());
+            data.addProperty("ended", true);
+            Files.writeString(world, data.toString());
+            handler.pollBackends();
+        }
+        evidence(id, boot);
+        handler.pollBackends();
+    }
+
     private void completeSuccessfulTransfer() {
         ConnectionRequestBuilder.Result result = mock(ConnectionRequestBuilder.Result.class);
         when(result.isSuccessful()).thenReturn(true);
+        when(result.getAttemptedConnection()).thenReturn(beta);
         when(request.connect()).thenAnswer(ignored -> {
             alphaPlayers.set(List.of());
+            when(player.getCurrentServer()).thenReturn(Optional.of(arrival));
             return CompletableFuture.completedFuture(result);
         });
-        handler.onPlayerDied(source, UUID.randomUUID());
-        handler.onTransferReady(source);
+        handler.onPlayerDied(source, UUID.randomUUID(), "world-a");
+        ready();
     }
 
     @Test
@@ -903,4 +999,224 @@ class TransferHandlerTest {
         org.mockito.Mockito.verifyNoInteractions(resetSignaller);
     }
 
+
+    @Test
+    void initialCheckpointFailureDeniesRealPreconnectAndLeavesNoPointer() throws Exception {
+        Path lifecycle = directory.resolve("current-world.json");
+        handler = durableHandler(lifecycle, new DeathCounterState(), resetSignaller);
+        Files.createDirectory(lifecycle);
+        Files.writeString(lifecycle.resolve("blocker"), "fixture");
+        when(player.getCurrentServer()).thenReturn(Optional.empty());
+        var listener = new ServerLifecycleListener(handler, new DeathCounterState());
+        var event = new com.velocitypowered.api.event.player.ServerPreConnectEvent(player, alpha);
+        assertThrows(IllegalStateException.class, () -> listener.onServerPreConnect(event));
+        assertFalse(event.getResult().isAllowed());
+        assertFalse(handler.onBackendJoined("alpha", player));
+        Files.delete(lifecycle.resolve("blocker"));
+        Files.delete(lifecycle);
+        Files.delete(directory.resolve("a/config/linkedhardcore/status.json"));
+        assertEquals(Optional.of(beta), handler.initialServer());
+        assertTrue(Files.isRegularFile(lifecycle));
+    }
+
+    @Test
+    void changedGenerationCannotReplaceCurrentPointerAfterPreapproval() throws Exception {
+        Path lifecycle = directory.resolve("current-world.json");
+        handler = durableHandler(lifecycle, new DeathCounterState(), resetSignaller);
+        assertEquals(Optional.of(alpha), handler.initialServer());
+        String expected = Files.readString(lifecycle);
+        Path data = directory.resolve("a/config/linkedhardcore");
+        Files.delete(data.resolve("world-generation.json"));
+        assertFalse(handler.onBackendJoined("alpha", player));
+        BackendFixture.publish(data, "logical-a", "replaced", "boot-new", true, 1, null);
+        assertFalse(handler.onBackendJoined("alpha", player));
+        assertTrue(handler.initialServer().isEmpty());
+        assertEquals(expected, Files.readString(lifecycle));
+    }
+
+    @Test
+    void retryKeepsTheSameTokenAndRetargetRejectsTheOldCountdown() throws Exception {
+        var clock = new java.util.concurrent.atomic.AtomicLong(1);
+        handler = new TransferHandler(proxy, config, statuses, resetSignaller, LoggerFactory.getLogger("test"),
+            new DeathCounterState(), ignored -> { }, endedRuns::incrementAndGet, ignored -> { }, null, clock::get);
+        when(source.sendPluginMessage(any(), any(byte[].class))).thenThrow(new IllegalStateException("lost ACK"));
+        when(alpha.sendPluginMessage(any(), any(byte[].class))).thenThrow(new IllegalStateException("lost PREPARE"))
+            .thenReturn(true);
+        handler.onPlayerDied(source, participant, "world-a");
+        assertEquals(1, endedRuns.get());
+        UUID old = assignment("a").transferToken();
+        clearInvocations(alpha);
+        for (int i = 0; i < 10; i++) handler.pollBackends();
+        verify(alpha, never()).sendPluginMessage(any(), any(byte[].class));
+        clock.addAndGet(2_000_000_000L);
+        handler.pollBackends();
+        verify(alpha).sendPluginMessage(Protocol.CHANNEL, Protocol.encodePrepareTransfer(old));
+        Files.delete(directory.resolve("b/config/linkedhardcore/status.json"));
+        handler.pollBackends();
+        UUID next = assignment("a").transferToken();
+        assertFalse(old.equals(next));
+        handler.onTransferReady(source, old);
+        verify(player, never()).createConnectionRequest(any());
+        when(player.createConnectionRequest(gamma)).thenReturn(request);
+        when(request.connect()).thenReturn(new CompletableFuture<>());
+        handler.onTransferReady(source, next);
+        verify(player).createConnectionRequest(gamma);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"thrown", "redirect", "changed", "failed", "missing", "other-run"})
+    void uncertainTransfersCannotCommitThroughLogoutOrRestart(String failure) throws Exception {
+        Path lifecycle = directory.resolve("current-world.json");
+        handler = durableHandler(lifecycle, new DeathCounterState(), resetSignaller);
+        handler.initialServer();
+        var future = new CompletableFuture<ConnectionRequestBuilder.Result>();
+        if (failure.equals("thrown")) when(request.connect()).thenThrow(new IllegalStateException("offline"));
+        else when(request.connect()).thenReturn(future);
+        handler.onPlayerDied(source, participant, "world-a");
+        ready();
+        if (failure.equals("changed")) BackendFixture.publish(directory.resolve("b/config/linkedhardcore"),
+            "logical-b", "replacement", "other-boot", true, 1, null);
+        if (failure.equals("missing")) Files.delete(directory.resolve("b/config/linkedhardcore/status.json"));
+        if (failure.equals("other-run")) {
+            Path world = directory.resolve("b/config/linkedhardcore/world-generation.json");
+            var data = com.google.gson.JsonParser.parseString(Files.readString(world)).getAsJsonObject();
+            data.addProperty("runId", "another-run");
+            Files.writeString(world, data.toString());
+        }
+        var result = mock(ConnectionRequestBuilder.Result.class);
+        when(result.isSuccessful()).thenReturn(!failure.equals("failed"));
+        when(result.getAttemptedConnection()).thenReturn(failure.equals("redirect") ? gamma : beta);
+        alphaPlayers.set(List.of());
+        when(player.getCurrentServer()).thenReturn(Optional.of(arrival));
+        future.complete(result);
+        handler.pollBackends();
+        handler = durableHandler(lifecycle, new DeathCounterState(), resetSignaller);
+        assertTrue(handler.initialServer().isEmpty());
+        assertFalse(handler.onBackendJoined("beta", player));
+        assertEquals(0, newRuns.get());
+        assertEquals(RunAssignment.State.ENDED, assignment("a").state());
+        assertEquals(RunAssignment.State.HOLD, assignment("b").state());
+        verify(resetSignaller, never()).signalReset(any());
+    }
+
+    @Test
+    void partialFailureRequiresOnlyTheOutstandingSessionToReconnect() throws Exception {
+        Path lifecycle = directory.resolve("current-world.json");
+        handler = durableHandler(lifecycle, new DeathCounterState(), resetSignaller);
+        handler.initialServer();
+        Player second = mock(Player.class);
+        UUID secondId = UUID.randomUUID();
+        when(second.getUniqueId()).thenReturn(secondId);
+        var request2 = mock(ConnectionRequestBuilder.class);
+        when(second.createConnectionRequest(beta)).thenReturn(request2);
+        when(request2.connect()).thenReturn(CompletableFuture.failedFuture(new IllegalStateException("offline")));
+        alphaPlayers.set(List.of(player, second));
+        completeSuccessfulTransfer();
+        assertTrue(handler.onBackendJoined("beta", player), "A delayed successful post-connect stays held");
+        assertEquals(0, newRuns.get());
+        assertEquals(RunAssignment.State.HOLD, assignment("b").state());
+        handler = durableHandler(lifecycle, new DeathCounterState(), resetSignaller);
+        assertTrue(handler.initialServer().isEmpty());
+        assertTrue(handler.connectionServer(player, "beta").isEmpty());
+        Player replacement = mock(Player.class);
+        when(replacement.getUniqueId()).thenReturn(secondId);
+        assertEquals(Optional.of(beta), handler.connectionServer(replacement, "alpha"));
+        assertFalse(handler.onBackendJoined("beta", second));
+        verify(resetSignaller, never()).signalReset(any());
+        assertTrue(handler.onBackendJoined("beta", replacement));
+        assertEquals(1, newRuns.get());
+        assertEquals(RunAssignment.State.ACTIVE, assignment("b").state());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void commitWriteFailureCannotReleaseOrRetireUntilDurable(boolean finalWrite) throws Exception {
+        Path lifecycle = directory.resolve("current-world.json");
+        Path saved = directory.resolve("previous.json");
+        Runnable block = () -> {
+            try {
+                Files.move(lifecycle, saved);
+                Files.createDirectory(lifecycle);
+                Files.writeString(lifecycle.resolve("blocker"), "fixture");
+            } catch (java.io.IOException e) {
+                throw new java.io.UncheckedIOException(e);
+            }
+        };
+        handler = new TransferHandler(proxy, config, statuses, resetSignaller, LoggerFactory.getLogger("test"),
+            new DeathCounterState(), ignored -> { }, endedRuns::incrementAndGet, () -> {
+                if (newRuns.incrementAndGet() == 1 && finalWrite) block.run();
+            }, lifecycle);
+        handler.initialServer();
+        var connection = new CompletableFuture<ConnectionRequestBuilder.Result>();
+        when(request.connect()).thenReturn(connection);
+        handler.onPlayerDied(source, participant, "world-a");
+        ready();
+        if (!finalWrite) block.run();
+        alphaPlayers.set(List.of());
+        when(player.getCurrentServer()).thenReturn(Optional.of(arrival));
+        var result = mock(ConnectionRequestBuilder.Result.class);
+        when(result.isSuccessful()).thenReturn(true);
+        when(result.getAttemptedConnection()).thenReturn(beta);
+        connection.complete(result);
+        assertEquals(finalWrite ? "COMMITTING" : "CONNECTING",
+            new Gson().fromJson(Files.readString(saved), com.google.gson.JsonObject.class)
+                .getAsJsonObject("pendingTransfer").get("phase").getAsString());
+        assertThrows(IllegalStateException.class, handler::pollBackends);
+        assertTrue(handler.onBackendJoined("beta", player));
+        assertEquals(RunAssignment.State.HOLD, assignment("b").state());
+        assertEquals(RunAssignment.State.ENDED, assignment("a").state());
+        verify(resetSignaller, never()).signalReset(any());
+        Files.delete(lifecycle.resolve("blocker"));
+        Files.delete(lifecycle);
+        Files.move(saved, lifecycle);
+        handler.pollBackends();
+        assertEquals(1, newRuns.get());
+        assertEquals(RunAssignment.State.ACTIVE, assignment("b").state());
+        retire("a", "boot-a");
+        verify(resetSignaller).signalReset(any());
+    }
+
+    @Test
+    void rebindCannotNormalizeConflictingRequestEvidence() throws Exception {
+        var files = new FileResetSignaller(config, LoggerFactory.getLogger("test"));
+        handler = durableHandler(directory.resolve("current-world.json"), new DeathCounterState(), files);
+        handler.initialServer();
+        completeSuccessfulTransfer();
+        retire("a", "boot-a");
+        evidence("a", "replacement-boot");
+        Path dir = directory.resolve("a/config/linkedhardcore");
+        Path published = dir.resolve("reset.request.json");
+        String original = Files.readString(published);
+        for (String field : List.of("previousRunId", "unexpected")) {
+            String bad = "{\"" + field + "\":\"conflict\"," + original.substring(1);
+            Files.writeString(published, bad);
+            handler.pollBackends();
+            assertEquals(bad, Files.readString(published));
+            assertEquals(original, Files.readString(dir.resolve("reset.pending.json")));
+        }
+    }
+
+    @Test
+    void corruptParticipantOrContradictoryCleanupCannotAuthorizeRetirement() throws Exception {
+        Path lifecycle = directory.resolve("current-world.json");
+        handler = durableHandler(lifecycle, new DeathCounterState(), resetSignaller);
+        handler.initialServer();
+        when(request.connect()).thenReturn(new CompletableFuture<>());
+        handler.onPlayerDied(source, participant, "world-a");
+        ready();
+        String saved = Files.readString(lifecycle);
+        var conflict = new Gson().fromJson(saved, com.google.gson.JsonObject.class);
+        conflict.getAsJsonObject("resetAfterTransfer").addProperty("beta", "world-b");
+        conflict.getAsJsonObject("resetRunIds").addProperty("beta", assignment("b").runId());
+        for (String broken : List.of(conflict.toString(),
+            saved.replace("\"outstanding\":", "\"outstanding\":[],\"outstanding\":"),
+            saved.replace("\"schemaVersion\":2", "\"schemaVersion\":2.5"))) {
+            assertFalse(saved.equals(broken));
+            Files.writeString(lifecycle, broken);
+            assertThrows(IllegalStateException.class, () -> durableHandler(lifecycle, new DeathCounterState(), resetSignaller));
+            assertEquals(broken, Files.readString(lifecycle));
+            assertEquals(RunAssignment.State.HOLD, assignment("b").state());
+        }
+        verify(resetSignaller, never()).signalReset(any());
+    }
 }

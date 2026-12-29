@@ -21,13 +21,21 @@ import uuid
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def executor(function, directory):
-    subprocess.run(["bash", "-c", 'source "$1"; SERVER_ID=a; "$2" "$3"', "fixture",
-                    str(ROOT / "docker/entrypoint.sh"), function, str(directory)], check=True)
+def executor(function, directory, *args):
+    return subprocess.check_output(
+        ["bash", "-c", 'source "$1"; SERVER_ID=a; shift; "$@"', "fixture",
+         str(ROOT / "docker/entrypoint.sh"), function, str(directory), *args], text=True
+    ).strip()
 
 
 def read_json(path):
     return json.loads(path.read_text())
+
+
+def publish(path, record):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(record))
+    temporary.replace(path)
 
 
 def seed(directory):
@@ -57,7 +65,7 @@ class Backend:
         self.last_boot = status["bootId"]
         return status
 
-    def wait_status(self, expected, timeout=90, previous_boot=None):
+    def wait_status(self, expected, timeout=90, previous_boot=None, retired_run=None):
         deadline = time.monotonic() + timeout
         path = self.directory / "config/linkedhardcore/status.json"
         while time.monotonic() < deadline:
@@ -66,7 +74,8 @@ class Backend:
             try:
                 status = read_json(path)
                 if (status["state"] == expected and status["playerCount"] == 0
-                        and status["bootId"] != previous_boot):
+                        and status["bootId"] != previous_boot
+                        and (retired_run is None or status.get("retiredRunId") == retired_run)):
                     return status
             except (OSError, ValueError, KeyError):
                 pass
@@ -141,7 +150,11 @@ def main():
             sentinel.write_text("previous run\n")
             world = read_json(metadata / "world-generation.json")
             world["used"] = True  # Isolated fixture models prior play; the JVM is stopped.
-            (metadata / "world-generation.json").write_text(json.dumps(world))
+            publish(metadata / "world-generation.json", world)
+            run_id = str(uuid.uuid4())
+            assignment = {"generationId": initial["generationId"], "runId": run_id,
+                          "modifier": "none", "state": "ACTIVE"}
+            publish(metadata / "modifier.json", assignment)
             # Model a committed report with no connected plugin-message carrier.
             outbox_file = metadata / "death-outbox.json"
             committed_death = json.dumps({"schemaVersion": 1, "protocolVersion": 3, "serverId": "a",
@@ -153,6 +166,7 @@ def main():
             resumed = backend.start("live")
             assert resumed["generationId"] == initial["generationId"]
             assert resumed["bootId"] != initial["bootId"]
+            assert read_json(metadata / "world-generation.json")["runId"] == run_id
             before = resumed["updatedAt"]
             time.sleep(args.idle_seconds)
             after = backend.wait_status("live")
@@ -167,25 +181,30 @@ def main():
             assert after["bootId"] != previous_boot and after["generationId"] == initial["generationId"]
             assert sentinel.exists() and seed(directory) == old_seed
             assert outbox_file.read_text() == committed_death
-            print("Idle heartbeat, pending outbox, and crash/restart preservation passed; requesting a reset.", flush=True)
+            print("Checking Fabric's retirement acknowledgement before requesting a reset.", flush=True)
+            publish(metadata / "modifier.json", dict(assignment, state="RETIRED"))
+            retired = backend.wait_status("live", retired_run=run_id)
+            assert retired["bootId"] == after["bootId"] and retired["generationId"] == initial["generationId"]
             request_id = str(uuid.uuid4())
             request = {"schemaVersion": 2, "serverId": "a", "requestId": request_id,
-                       "requestedAt": after["updatedAt"], "previousGenerationId": after["generationId"],
-                       "previousBootId": after["bootId"]}
+                       "requestedAt": retired["updatedAt"], "previousGenerationId": retired["generationId"],
+                       "previousBootId": retired["bootId"], "previousRunId": run_id}
             for name in ("reset.pending.json", "reset.request.json"):
-                (metadata / name).write_text(json.dumps(request))
-            resetting = backend.wait_status("resetting")
-            executor("reset_is_safe", directory)
+                publish(metadata / name, request)
+            resetting = backend.wait_status("resetting", retired_run=run_id)
+            assert resetting["resettingRequestId"] == request_id
+            proof = executor("reset_proof", directory, "live")
             backend.stop()
-            executor("complete_world_reset", directory)
+            executor("complete_world_reset", directory, proof)
             assert not sentinel.exists() and not (metadata / "status.json").exists()
             assert not (metadata / "reset.request.json").exists()
-            assert (metadata / "reset.pending.json").exists()
+            assert read_json(metadata / "reset.pending.json") == request
             assert outbox_file.read_text() == committed_death
             regenerated = backend.start("ready")
             assert regenerated["generationId"] == regenerated["completedResetId"] == request_id
             assert regenerated["bootId"] != resetting["bootId"]
             assert regenerated["worldUsed"] is False
+            assert "retiredRunId" not in regenerated
             assert outbox_file.read_text() == committed_death  # Retired report is quarantined, not discarded.
             backend.stop()
             new_seed = seed(directory)
@@ -194,7 +213,7 @@ def main():
                       "newSeed": new_seed, "oldGeneration": initial["generationId"], "newGeneration": request_id,
                       "ordinaryRestartPreservedWorld": True, "oldSentinelRemoved": True,
                       "heartbeatStayedFresh": True, "pendingDeathSurvivedCrashRestart": True,
-                      "pendingDeathSurvivedReset": True}
+                      "pendingDeathSurvivedReset": True, "confirmedRetiredRunId": run_id}
             (reports / "result.json").write_text(json.dumps(result, indent=2) + "\n")
             print(json.dumps(result, indent=2), flush=True)
         finally:

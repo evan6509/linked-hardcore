@@ -1,119 +1,164 @@
 package dev.linkedhardcore.fabric.death;
 
 import dev.linkedhardcore.fabric.config.ModConfig;
+import dev.linkedhardcore.fabric.status.Assignment;
+import dev.linkedhardcore.fabric.status.StatusFileWriter;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ClientboundSetActionBarTextPacket;
 import net.minecraft.network.protocol.game.ServerboundClientCommandPacket;
-import java.util.List;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.GameType;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
+import java.util.List;
+import java.util.UUID;
+import java.util.function.LongSupplier;
 
-/**
- * Handles the post-death flow for the whole linked player pool: everyone is put
- * into spectator, then either waits for an available server or runs the on-screen
- * transfer countdown once one is ready.
- *
- * <p>Flow:
- * <ol>
- *   <li>{@code WAIT_FOR_SERVER} from the proxy → spectate everyone, respawn any
- *       dead player, and show "Waiting for available server" until told otherwise.</li>
- *   <li>{@code PREPARE_TRANSFER} from the proxy → spectate everyone and run the
- *       action-bar countdown. When it reaches zero, tell the proxy via
- *       {@code TRANSFER_READY} that it may transfer everyone.</li>
- * </ol>
- *
- * <p>Players respawn into normal play (survival) when they arrive at the
- * destination ({@link #respawnOnJoin}). The countdown is driven by wall-clock
- * time sampled each server tick.
- */
+import static dev.linkedhardcore.fabric.status.Assignment.State.ACTIVE;
+import static dev.linkedhardcore.fabric.status.Assignment.State.ENDED;
+
+/** Admission, spectator protection and the scoped transfer countdown all run on the server thread. */
 public final class TransferCountdown {
-
-    private static final Logger LOGGER = LoggerFactory.getLogger("linkedhardcore");
-
     private static final Component WAITING_TEXT = Component.literal("§eWaiting for available server...");
-    private static final Component COUNTDOWN_PREFIX = Component.literal("§cTransferring in §e");
-
     private final ModConfig config;
     private final TransferReadyNotifier notifier;
+    private final StatusFileWriter status;
+    private final LongSupplier clock;
+    private MinecraftServer server;
+    private boolean active;
+    private boolean localDeath;
+    private boolean waiting;
+    private UUID token;
+    private long deadline;
+    private long nextReady;
+    private long nextBar;
+    private long nextCheck;
 
-    /** Absolute end time (millis) the active countdown finishes at; null when idle. */
-    private volatile Long countdownEnd;
-    /** Whether we are waiting for an available server (showing the waiting bar). */
-    private volatile boolean waitingForServer;
-
-    public TransferCountdown(ModConfig config, TransferReadyNotifier notifier) {
-        this.config = config;
-        this.notifier = notifier;
+    public TransferCountdown(ModConfig config, TransferReadyNotifier notifier, StatusFileWriter status) {
+        this(config, notifier, status, System::currentTimeMillis);
     }
 
-    /**
-     * Enters the "waiting for an available server" state: spectates everyone,
-     * respawns any dead player, and shows the waiting message until the proxy
-     * sends PREPARE_TRANSFER. Called on the server thread.
-     */
+    public TransferCountdown(ModConfig config, TransferReadyNotifier notifier, StatusFileWriter status, LongSupplier clock) {
+        this.config = config;
+        this.notifier = notifier;
+        this.status = status;
+        status.trackPendingDeath(notifier::hasPendingDeath);
+        this.clock = clock;
+    }
+
+    public void serverStarted(MinecraftServer server) {
+        this.server = server;
+        refresh(false);
+    }
+
+    /** A protected spectator can still die (for example, /kill). Never count that as a new life. */
+    public boolean acceptsDeath() {
+        if (!active) return false;
+        // A missing assignment cannot undo a death that occurred during admitted play.
+        // Persist that intent for the already-bound generation and stay protected.
+        Assignment latest = refresh(false);
+        return latest == null || active;
+    }
+
+    /** Freeze living players in the death hook. Vanilla must finish dying before we request respawn. */
+    public void recordDeath() {
+        boolean first = !localDeath;
+        localDeath = true;
+        active = false;
+        if (first && server != null) {
+            for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+                if (player.getHealth() > 0) protect(player);
+            }
+        }
+    }
+
+    /** The outbox is durable until the ACK. Persist the ended latch before that ACK can remove it. */
+    public void checkpointDeath() {
+        recordDeath();
+        status.markWorldEnded();
+    }
+
+    private Assignment refresh(boolean joining) {
+        nextCheck = clock.getAsLong() + 1000;
+        Assignment assignment = status.assignment(joining, localDeath);
+        boolean allow = assignment != null && assignment.state() == ACTIVE && !localDeath;
+        if (allow && !active && server != null) {
+            for (ServerPlayer player : server.getPlayerList().getPlayers()) release(player);
+        }
+        active = allow;
+        if (assignment == null || assignment.state() != ENDED) {
+            token = null;
+            waiting = false;
+        } else if (assignment.transferToken() == null) {
+            token = null;
+        } else {
+            waiting = false;
+            if (!assignment.transferToken().equals(token)) token = null;
+        }
+        return assignment;
+    }
+
+    /** A frame can act only on the proxy's current assignment, including the absence of a WAIT token. */
     public void waitForServer(MinecraftServer server) {
-        countdownEnd = null;
-        waitingForServer = true;
-        LOGGER.info("[linkedhardcore] Waiting for an available server; spectating {} player(s)", server.getPlayerCount());
+        if (waiting && clock.getAsLong() < nextCheck) return;
+        Assignment assignment = refresh(false);
+        if (assignment == null || assignment.state() != ENDED || assignment.transferToken() != null || waiting) return;
+        waiting = true;
         spectateAll(server);
         showBar(server, WAITING_TEXT);
     }
 
-    /**
-     * Starts the transfer countdown: spectates everyone (idempotent) and runs the
-     * on-screen countdown. Called on the server thread when {@code PREPARE_TRANSFER}
-     * arrives from the proxy (i.e. a destination server is ready).
-     */
-    public void start(MinecraftServer server) {
-        waitingForServer = false;
-        countdownEnd = System.currentTimeMillis() + config.transferCountdownSeconds() * 1000L;
-        LOGGER.info("[linkedhardcore] Starting transfer countdown ({}s); spectating {} player(s)",
-            config.transferCountdownSeconds(), server.getPlayerCount());
+    public void start(MinecraftServer server, UUID requested) {
+        if (requested.equals(token) && clock.getAsLong() < nextCheck) return;
+        Assignment assignment = refresh(false);
+        if (assignment == null || assignment.state() != ENDED || !requested.equals(assignment.transferToken())
+            || requested.equals(token)) return;
+        token = requested;
+        deadline = clock.getAsLong() + config.transferCountdownSeconds() * 1000L;
+        nextReady = deadline;
         spectateAll(server);
         showBar(server, countdownText(config.transferCountdownSeconds()));
     }
 
-    /**
-     * Called on every server tick: shows the waiting message or updates the
-     * countdown from the remaining wall-clock seconds, and fires
-     * {@code TRANSFER_READY} when the countdown finishes.
-     */
     public void tick(MinecraftServer server) {
-        if (waitingForServer) {
-            showBar(server, WAITING_TEXT);
-            return;
+        long now = clock.getAsLong();
+        boolean due = token != null && now >= nextReady;
+        // Validate again at the send boundary even when the token changed between periodic reads.
+        if (due || now >= nextCheck) refresh(false);
+        if (active) return;
+        spectateAll(server);
+        if (token != null && now >= nextReady) {
+            nextReady = now + 1000;
+            // Re-read the live list after respawn. Vanilla or another mod can refuse a
+            // game-mode change, in which case this reservation must wait and retry.
+            if (server.getPlayerList().getPlayers().stream()
+                .allMatch(player -> player.getHealth() > 0 && player.gameMode() == GameType.SPECTATOR)) {
+                notifier.notifyTransferReady(server, token);
+            }
+        } else if (now >= nextBar) {
+            if (waiting) showBar(server, WAITING_TEXT);
+            else if (token != null && now < deadline) showBar(server, countdownText((int) ((deadline - now + 999) / 1000)));
         }
-        Long end = countdownEnd;
-        if (end == null) {
-            return;
-        }
-        long remainingMillis = end - System.currentTimeMillis();
-        if (remainingMillis <= 0) {
-            countdownEnd = null;
-            LOGGER.info("[linkedhardcore] Countdown finished; notifying proxy");
-            notifier.notifyTransferReady(server);
-            return;
-        }
-        showBar(server, countdownText((int) Math.ceil(remainingMillis / 1000.0)));
     }
 
-    /**
-     * Respawns a player into normal play (survival) when they join, undoing the
-     * spectator state applied before the transfer. Called on the JOIN event.
-     */
+    /** Persist first use and re-read both the assignment and the death journal before admitting anyone. */
     public void respawnOnJoin(ServerPlayer player) {
-        if (player.gameMode() == GameType.SPECTATOR) {
-            player.setGameMode(GameType.SURVIVAL);
-            LOGGER.info("[linkedhardcore] Respawning {} into play", player.getName().getString());
-        }
+        refresh(true);
+        if (active) release(player);
+        else spectatePlayer(player);
     }
 
-    private void spectateAll(MinecraftServer server) {
-        // Vanilla respawn replaces the player in this list, so iterate a snapshot.
+    public void afterRespawn(ServerPlayer replacement) {
+        if (active) refresh(false);
+        if (!active) protect(replacement);
+    }
+
+    private static void release(ServerPlayer player) {
+        if (player.gameMode() == GameType.SPECTATOR) player.setGameMode(GameType.SURVIVAL);
+    }
+
+    private static void spectateAll(MinecraftServer server) {
+        // The vanilla respawn handler replaces an entry in the live player list.
         for (ServerPlayer player : List.copyOf(server.getPlayerList().getPlayers())) {
             spectatePlayer(player);
         }
@@ -121,23 +166,24 @@ public final class TransferCountdown {
 
     static void spectatePlayer(ServerPlayer player) {
         if (player.getHealth() <= 0) {
-            // Use the vanilla handler so the connection's player, position and
-            // client load timer are updated along with the respawn packet.
             var connection = player.connection;
             connection.handleClientCommand(new ServerboundClientCommandPacket(
                 ServerboundClientCommandPacket.Action.PERFORM_RESPAWN));
             player = connection.player;
         }
-        player.setGameMode(GameType.SPECTATOR);
-        LOGGER.info("[linkedhardcore] Spectating {}", player.getName().getString());
+        protect(player);
+    }
+
+    private static void protect(ServerPlayer player) {
+        if (player.gameMode() != GameType.SPECTATOR) player.setGameMode(GameType.SPECTATOR);
     }
 
     private static Component countdownText(int remaining) {
-        return COUNTDOWN_PREFIX.copy().append(Component.literal(String.valueOf(remaining)))
-            .append(Component.literal("§c..."));
+        return Component.literal("§cTransferring in §e" + remaining + "§c...");
     }
 
-    private static void showBar(MinecraftServer server, Component text) {
+    private void showBar(MinecraftServer server, Component text) {
+        nextBar = clock.getAsLong() + 1000;
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
             player.connection.send(new ClientboundSetActionBarTextPacket(text));
         }

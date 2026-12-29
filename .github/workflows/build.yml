@@ -51,8 +51,33 @@ jobs:
             fabric-mod/build/${{ matrix.minecraft }}/test-results/
             velocity-plugin/build/test-results/
 
+  server-plugin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Build and test the shared Spigot, Paper, Purpur and Folia JAR
+        run: ./gradlew -p server-plugin --no-daemon --max-workers=1 "-Pmod_version=$MOD_VERSION" clean build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linked-hardcore-server
+          path: server-plugin/build/libs/linked-hardcore-server-${{ env.MOD_VERSION }}.jar
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: test-results-server
+          overwrite: true
+          path: server-plugin/build/test-results/
+
   release:
-    needs: build
+    needs: [build, server-plugin]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -65,6 +90,10 @@ jobs:
         with:
           pattern: linked-hardcore-mc*
           merge-multiple: true
+          path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: linked-hardcore-server
           path: dist
       - name: Publish verified backend and proxy JARs to GitHub Releases
         env:

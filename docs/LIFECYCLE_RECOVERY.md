@@ -2,15 +2,16 @@
 
 The proxy checkpoints the current world and the pending handoff together in
 `plugins/linkedhardcore/current-world.json`. This proxy-owned file uses lifecycle
-schema 1; backend world/status/reset files continue to use reset schema 2.
+schema 2. The backend files retain reset schema 2 with required retirement and
+request acknowledgements.
 The old flat `{serverName, generationId}` format remains readable.
 
 The lifecycle records:
 
 - The current Velocity server name, world generation, and committed run ID.
 - A pending next-run ID, phase, source generations, selected destination generation,
-  and the accepted death-counter record.
-- Source generations still awaiting publication of their reset requests.
+  source run IDs, the accepted death-counter record and outstanding participant UUIDs.
+- Committed source generations and run IDs awaiting retirement acknowledgement.
 
 An accepted death is checkpointed before the proxy publishes its pending transfer,
 increments the death counter, ACKs it, or starts a countdown. If that initial write
@@ -21,10 +22,10 @@ source world in survival.
 
 | Phase | Recovery |
 |-------|----------|
-| Waiting | Re-evaluate verified unused destinations; prepare a used empty standby when needed. |
+| Waiting | Re-evaluate unused destinations. Preserve unrelated used standbys. |
 | Countdown | On proxy restart, return to waiting and replay preparation. If everybody is offline, commit a verified fresh destination without requiring a plugin-message carrier. An unavailable reservation is released so another fresh destination can be selected. |
 | Connecting | On restart, enter recovery and retain the exact reserved destination generation; players may already have entered it. |
-| Recovering | Preserve worlds while players remain connected. Once all configured backends are empty, finish the handoff to the reserved generation when its heartbeat is healthy. |
+| Recovering | Admit only expected reconnects to the held destination. Persist each confirmed session arrival. Even when everyone logs out, any missing participant blocks commit and source retirement. |
 | Committing | Restore the accepted counter even if its separate store is unavailable. Retain the journal and retry until the counter is durable, then start the same timer run ID idempotently and persist source-reset cleanup. |
 
 The timer checkpoint also carries the run ID. Replaying a commit for that same ID
@@ -34,8 +35,11 @@ the source's old ended flag as a death in the new world. During upgrade, an ende
 legacy timer with a known current-world pointer is converted into a pending handoff;
 an ended run with no world identity blocks routing until its pointer is restored.
 
-Source cleanup checks the exact ended generation and emptiness before requesting a
-reset. Missing/booting status is retried when the source publishes its actual boot
+Both commit checkpoints must succeed before cleanup can start. Assignment
+publication and timer transitions are retryable. Fabric binds the source run
+before receiving `RETIRED`. The proxy then waits for a fresh empty heartbeat
+with that exact `retiredRunId`. The executor separately requires an empty
+`resetting` heartbeat for the exact `resettingRequestId`. Missing/booting status is retried when the source publishes its actual boot
 identity. Cleanup remains durable until `reset.pending.json` is published; a source
 already changed to another generation is not wiped again.
 
@@ -87,11 +91,18 @@ Do not delete the volume during this upgrade. If no current-world file exists an
 multiple used worlds are preserved, select the intended resumable backend as described
 in [the reset contract](RESET_CONTRACT.md).
 
-Update the proxy, every backend mod, and the executor together. Partial connection
-failures still preserve occupied sources rather than wiping them. Recovery proceeds
-when all players disconnect and the reserved destination is healthy; source/destination
-generation conflicts require investigation rather than silently selecting another
-already-used world.
+Update the proxy, all backend components and the executor together. Preserve
+backups of all worlds, proxy state, assignment and journal files. Stop older
+versions only after outstanding transfers and resets finish. A schema-1
+`CONNECTING` or `RECOVERING` record lacks participant evidence and blocks
+startup until reconciled. Legacy cleanup without a source run ID remains
+parked. Invalid history or conflicting metadata requires repair from verified
+state. Never erase the journals to force a restart.
+
+A participant whose original connection failed must reconnect with the same
+account. An interrupted proxy may require all participants to reconnect.
+Players already on the destination stay protected. If an account is unavailable,
+preserve both worlds and investigate the outstanding UUIDs in `current-world.json`.
 
 ```sh
 bash docker/tests/proxy_persistence_test.sh

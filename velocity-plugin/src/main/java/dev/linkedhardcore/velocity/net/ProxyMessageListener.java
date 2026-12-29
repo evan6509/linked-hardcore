@@ -59,7 +59,7 @@ public final class ProxyMessageListener {
             }
             transferHandler.onPlayerDied(source, msg.playerUuid(), msg.generationId());
         } else if (msg.isTransferReady()) {
-            transferHandler.onTransferReady(source);
+            transferHandler.onTransferReady(source, msg.playerUuid());
         } else if (msg.isResetComplete()) {
             transferHandler.onResetComplete(msg.serverId());
         } else {

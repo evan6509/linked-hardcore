@@ -2,13 +2,10 @@ package dev.linkedhardcore.fabric.death;
 
 import net.minecraft.server.MinecraftServer;
 
-/**
- * Implemented by whoever can deliver a {@code TRANSFER_READY} frame to the proxy.
- * Breaks the otherwise-circular dependency between {@link TransferCountdown} and
- * the networking messenger.
- */
-public interface TransferReadyNotifier {
+import java.util.UUID;
 
-    /** Tells the proxy the countdown finished; it may transfer everyone now. */
-    void notifyTransferReady(MinecraftServer server);
+/** The durable death queue and scoped countdown transport for the current backend. */
+public interface TransferReadyNotifier {
+    boolean hasPendingDeath();
+    void notifyTransferReady(MinecraftServer server, UUID token);
 }

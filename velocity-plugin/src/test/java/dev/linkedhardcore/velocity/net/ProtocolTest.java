@@ -17,6 +17,20 @@ class ProtocolTest {
     private static final UUID PLAYER = UUID.fromString("12345678-1234-5678-9abc-def012345678");
 
     @Test
+    void readyMustCarryExactlyOneReservationToken() {
+        byte[] ready = Protocol.encodePrepareTransfer(PLAYER);
+        assertEquals(17, ready.length);
+        assertEquals(0x0d, ready[0]);
+        ready[0] = 0x0e;
+        var parsed = Protocol.decodeInbound(ready).orElseThrow();
+        assertTrue(parsed.isTransferReady());
+        assertEquals(PLAYER, parsed.playerUuid());
+        assertTrue(Protocol.decodeInbound(new byte[] {5}).isEmpty());
+        assertTrue(Protocol.decodeInbound(java.util.Arrays.copyOf(ready, 16)).isEmpty());
+        assertTrue(Protocol.decodeInbound(java.util.Arrays.copyOf(ready, 18)).isEmpty());
+    }
+
+    @Test
     void decodesWorldScopedDeathRetries() {
         byte[] generation = "world-a".getBytes(StandardCharsets.UTF_8);
         byte[] frame = ByteBuffer.allocate(18 + generation.length).put((byte) 0x09)

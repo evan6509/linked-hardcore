@@ -1,5 +1,10 @@
 # Fabric compatibility validation
 
+The recorded startup, GameTest and release evidence below predates the v4
+recovery changes. Those checks need a fresh run before making any v4 runtime
+claims. Use matching proxy and backend builds and configure the server ID
+before booting.
+
 ## 26.4 and 26.4.1 ports, 2026-12-27
 
 These ports retain the 26.2 default, 26.3 support and durable death delivery
