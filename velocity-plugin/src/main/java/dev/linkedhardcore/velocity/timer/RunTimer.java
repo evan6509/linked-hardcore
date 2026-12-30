@@ -3,24 +3,31 @@ package dev.linkedhardcore.velocity.timer;
 import com.velocitypowered.api.event.Subscribe;
 import com.velocitypowered.api.event.connection.DisconnectEvent;
 import com.velocitypowered.api.event.player.ServerConnectedEvent;
+import com.velocitypowered.api.proxy.Player;
 import com.velocitypowered.api.proxy.ProxyServer;
 import com.velocitypowered.api.scheduler.ScheduledTask;
 import dev.linkedhardcore.velocity.config.PluginConfig;
 import dev.linkedhardcore.velocity.net.Protocol;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
-import java.util.HashSet;
-import java.util.Set;
+import java.io.UncheckedIOException;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 /** Persists and broadcasts one proxy-authoritative run timer to occupied backends. */
 public final class RunTimer {
+    private static final Logger LOGGER = LoggerFactory.getLogger(RunTimer.class);
+
     private final ProxyServer proxy;
     private final PluginConfig config;
     private final RunTimerState state;
     private final RunTimerStore store;
-    private final Set<UUID> onlinePlayers = new HashSet<>();
+    private final Map<UUID, Player> onlinePlayers = new HashMap<>();
     private ScheduledTask task;
+    private boolean checkpointPending;
     private boolean stopped;
 
     public RunTimer(ProxyServer proxy, PluginConfig config, RunTimerState state, RunTimerStore store) {
@@ -31,10 +38,11 @@ public final class RunTimer {
     }
 
     public synchronized void start(Object plugin) {
+        if (stopped || task != null) return;
         for (var player : proxy.getAllPlayers()) {
             if (player.getCurrentServer().filter(connection ->
                 config.backendServers().containsKey(connection.getServerInfo().getName())).isPresent()) {
-                onlinePlayers.add(player.getUniqueId());
+                onlinePlayers.put(player.getUniqueId(), player);
             }
         }
         state.setPlayersOnline(!onlinePlayers.isEmpty());
@@ -44,26 +52,35 @@ public final class RunTimer {
 
     @Subscribe
     public synchronized void onServerConnected(ServerConnectedEvent event) {
-        if (stopped) {
-            return;
-        }
+        if (stopped) return;
+        Player player = event.getPlayer();
         if (config.backendServers().containsKey(event.getServer().getServerInfo().getName())) {
-            onlinePlayers.add(event.getPlayer().getUniqueId());
+            UUID uuid = player.getUniqueId();
+            if (proxy.getPlayer(uuid).orElse(null) != player) return;
+            onlinePlayers.put(uuid, player);
+            occupancyChanged();
         } else {
-            onlinePlayers.remove(event.getPlayer().getUniqueId());
+            leave(player);
         }
-        state.setPlayersOnline(!onlinePlayers.isEmpty());
-        saveAndBroadcast();
     }
 
     @Subscribe
     public synchronized void onDisconnect(DisconnectEvent event) {
-        if (stopped) {
-            return;
-        }
-        onlinePlayers.remove(event.getPlayer().getUniqueId());
+        if (!stopped) leave(event.getPlayer());
+    }
+
+    private void leave(Player player) {
+        // A conflicting login or a late disconnect can share the live session's UUID.
+        UUID uuid = player.getUniqueId();
+        if (onlinePlayers.get(uuid) != player) return;
+        onlinePlayers.remove(uuid);
+        occupancyChanged();
+    }
+
+    private void occupancyChanged() {
         state.setPlayersOnline(!onlinePlayers.isEmpty());
-        saveAndBroadcast();
+        checkpointPending = true;
+        tick();
     }
 
     public synchronized void endRun() {
@@ -84,14 +101,16 @@ public final class RunTimer {
         }
     }
 
-    private synchronized void tick() {
-        if (stopped || onlinePlayers.isEmpty()) {
-            return;
-        }
+    synchronized void tick() {
+        if (stopped || (onlinePlayers.isEmpty() && !checkpointPending)) return;
         var snapshot = state.snapshot();
-        // Checkpoint active play every second for recovery after a proxy crash.
-        if (!snapshot.ended()) {
-            store.save(snapshot);
+        if (checkpointPending || !snapshot.ended()) {
+            try {
+                checkpoint(snapshot);
+            } catch (UncheckedIOException e) {
+                // The store logged the failure. Keep retrying even after the last player leaves.
+                return;
+            }
         }
         broadcast(snapshot);
     }
@@ -106,17 +125,28 @@ public final class RunTimer {
         store.save(state.snapshot());
     }
 
+    private void checkpoint(RunTimerState.Snapshot snapshot) {
+        checkpointPending = true;
+        store.save(snapshot);
+        checkpointPending = false;
+    }
+
     private void saveAndBroadcast() {
         var snapshot = state.snapshot();
-        store.save(snapshot);
+        // Run transitions must report failed writes to the transfer journal for retry.
+        checkpoint(snapshot);
         broadcast(snapshot);
     }
 
     private void broadcast(RunTimerState.Snapshot snapshot) {
         byte[] frame = Protocol.encodeRunTimer(snapshot.elapsedMillis(), snapshot.ended());
         for (String name : config.backendServers().keySet()) {
-            proxy.getServer(name).filter(server -> !server.getPlayersConnected().isEmpty())
-                .ifPresent(server -> server.sendPluginMessage(Protocol.CHANNEL, frame));
+            try {
+                proxy.getServer(name).filter(server -> !server.getPlayersConnected().isEmpty())
+                    .ifPresent(server -> server.sendPluginMessage(Protocol.CHANNEL, frame));
+            } catch (RuntimeException e) {
+                LOGGER.warn("[linkedhardcore] Could not broadcast run timer to '{}'", name, e);
+            }
         }
     }
 }

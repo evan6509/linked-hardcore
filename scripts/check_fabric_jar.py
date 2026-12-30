@@ -57,6 +57,7 @@ class InstallableJarTest(unittest.TestCase):
         self.assertEqual(self.metadata['id'], 'linkedhardcore')
         self.assertEqual(self.metadata['environment'], 'server')
         self.assertTrue(self.metadata['entrypoints']['server'])
+        self.assertIn('dev/linkedhardcore/common/CheckpointJson.class', self.jar.namelist())
         for entrypoint in self.metadata['entrypoints']['server']:
             self.assertIn(entrypoint.replace('.', '/') + '.class', self.jar.namelist())
         if args.version:
@@ -67,6 +68,7 @@ class InstallableJarTest(unittest.TestCase):
         with ZipFile(args.velocity) as plugin:
             metadata = json.loads(plugin.read('velocity-plugin.json'))
             self.assertEqual(metadata['id'], 'linkedhardcore')
+            self.assertIn('dev/linkedhardcore/common/CheckpointJson.class', plugin.namelist())
             self.assertEqual(metadata['version'], self.metadata['version'])
             self.assertIn(metadata['main'].replace('.', '/') + '.class', plugin.namelist())
 

@@ -3,8 +3,6 @@ package dev.linkedhardcore.fabric.net;
 import io.netty.buffer.Unpooled;
 import io.netty.handler.codec.DecoderException;
 import net.minecraft.network.FriendlyByteBuf;
-import net.minecraft.network.codec.StreamCodec;
-import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.minecraft.resources.Identifier;
 
 import java.util.ArrayList;
@@ -37,9 +35,6 @@ import java.util.UUID;
  *      byte  opcode = 0x01
  *      byte[16] playerUuid
  *
- *  [0x02] PREPARE_TRANSFER  proxy -> mod
- *      byte  opcode = 0x02
- *
  *  [0x03] RESET_COMPLETE    mod -> proxy
  *      byte  opcode = 0x03
  *      varint + utf8  serverId
@@ -47,9 +42,6 @@ import java.util.UUID;
  *  [0x04] ACK               proxy -> mod
  *      byte  opcode = 0x04
  *      byte[16] playerUuid
- *
- *  [0x05] TRANSFER_READY    mod -> proxy
- *      byte  opcode = 0x05
  *
  *  [0x06] WAIT_FOR_SERVER   proxy -> mod
  *      byte  opcode = 0x06
@@ -59,12 +51,17 @@ import java.util.UUID;
  *
  *  [0x08] RUN_TIMER         proxy -> mod
  *      long elapsedMillis, byte ended (0 or 1)
+ *
+ *  [0x09] WORLD_PLAYER_DIED mod -> proxy, UUID + generation string
+ *  [0x0a] WORLD_ACK         proxy -> mod, UUID + generation string
+ *  [0x0d] PREPARE_TRANSFER  proxy -> mod, reservation UUID
+ *  [0x0e] TRANSFER_READY    mod -> proxy, identical reservation UUID
  * </pre>
  */
 public final class Protocol {
 
     public static final String CHANNEL_NAME = "linkedhardcore:main";
-    public static final int PROTOCOL_VERSION = 3;
+    public static final int PROTOCOL_VERSION = 4;
     public static final Identifier CHANNEL = Identifier.fromNamespaceAndPath("linkedhardcore", "main");
 
     public static final byte OP_PLAYER_DIED = 0x01;
@@ -77,6 +74,8 @@ public final class Protocol {
     public static final byte OP_RUN_TIMER = 0x08;
     public static final byte OP_WORLD_PLAYER_DIED = 0x09;
     public static final byte OP_WORLD_ACK = 0x0a;
+    public static final byte OP_SCOPED_PREPARE = 0x0d;
+    public static final byte OP_SCOPED_READY = 0x0e;
 
     private Protocol() {
     }
@@ -112,16 +111,16 @@ public final class Protocol {
         return drain(buf);
     }
 
-    /** TRANSFER_READY: opcode only. Sent after the countdown. */
-    public static byte[] encodeTransferReady() {
+    /** TRANSFER_READY: echo the exact preparation token after its countdown. */
+    public static byte[] encodeTransferReady(UUID token) {
         FriendlyByteBuf buf = new FriendlyByteBuf(Unpooled.buffer());
-        buf.writeByte(OP_TRANSFER_READY);
+        buf.writeByte(OP_SCOPED_READY);
+        buf.writeUUID(token);
         return drain(buf);
     }
 
     // ---- Decoders (proxy -> mod) ---------------------------------------------
 
-    /** Result of decoding an inbound proxy message. */
     /** A proxy-authoritative death total for one player. */
     public record DeathCounter(UUID playerUuid, String playerName, int deaths) {
     }
@@ -135,7 +134,7 @@ public final class Protocol {
             this(opcode, playerUuid, deathCounters, runTimer, null);
         }
         public boolean isPrepareTransfer() {
-            return opcode == OP_PREPARE_TRANSFER;
+            return opcode == OP_SCOPED_PREPARE;
         }
 
         public boolean isWaitForServer() {
@@ -164,9 +163,8 @@ public final class Protocol {
         try {
             byte opcode = buf.readByte();
             return switch (opcode) {
-                case OP_PREPARE_TRANSFER -> new Inbound(opcode, null, List.of(), null);
-                case OP_WAIT_FOR_SERVER -> new Inbound(opcode, null, List.of(), null);
-                case OP_ACK -> buf.readableBytes() == 16
+                case OP_WAIT_FOR_SERVER -> new Inbound(buf.isReadable() ? (byte) 0 : opcode, null, List.of(), null);
+                case OP_SCOPED_PREPARE, OP_ACK -> buf.readableBytes() == 16
                     ? new Inbound(opcode, buf.readUUID(), List.of(), null) : new Inbound((byte) 0, null, List.of(), null);
                 case OP_WORLD_ACK -> {
                     UUID player = buf.readUUID();

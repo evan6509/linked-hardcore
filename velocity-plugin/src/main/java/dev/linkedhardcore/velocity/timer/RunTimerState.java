@@ -39,7 +39,9 @@ public final class RunTimerState {
     }
 
     public synchronized void startNewRun(String newRunId, boolean playersOnline) {
-        if (newRunId != null && newRunId.equals(runId)) {
+        if (newRunId != null && newRunId.isBlank()) throw new IllegalArgumentException("Blank run ID");
+        // Legacy callers have no run ID. Only an ended anonymous run can start another one.
+        if (newRunId == null ? runId == null && !ended : newRunId.equals(runId)) {
             setPlayersOnline(playersOnline);
             return;
         }
@@ -52,7 +54,7 @@ public final class RunTimerState {
 
     /** Loaded runs stay paused until a player connects; downtime is never counted. */
     public synchronized void restore(Snapshot snapshot) {
-        if (snapshot == null || snapshot.elapsedMillis() < 0) {
+        if (snapshot == null) {
             throw new IllegalArgumentException("Invalid run timer snapshot");
         }
         elapsedMillis = snapshot.elapsedMillis();
@@ -63,10 +65,17 @@ public final class RunTimerState {
 
     public synchronized Snapshot snapshot() {
         long activeMillis = runningSince == null ? 0 : Math.max(0, clockMillis.getAsLong() - runningSince);
-        return new Snapshot(elapsedMillis + activeMillis, ended, runId);
+        long remaining = Long.MAX_VALUE - elapsedMillis;
+        return new Snapshot(elapsedMillis + Math.min(activeMillis, remaining), ended, runId);
     }
 
     public record Snapshot(long elapsedMillis, boolean ended, String runId) {
+        public Snapshot {
+            if (elapsedMillis < 0 || (runId != null && runId.isBlank())) {
+                throw new IllegalArgumentException("Invalid run timer snapshot");
+            }
+        }
+
         public Snapshot(long elapsedMillis, boolean ended) {
             this(elapsedMillis, ended, null);
         }

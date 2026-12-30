@@ -30,9 +30,17 @@ public final class DeathCounterState {
     }
 
     public synchronized void restore(DeathRecord record) {
-        if (record != null && record.playerUuid() != null && record.playerName() != null && record.deaths() >= 0) {
-            records.put(record.playerUuid(), record);
+        if (record != null) {
+            // Replaying a pending death must not roll back a newer total.
+            records.merge(record.playerUuid(), record,
+                (current, restored) -> current.deaths() > restored.deaths() ? current : restored);
         }
+    }
+
+    /** Publish a complete, validated file in a single state change. */
+    synchronized void restoreAll(Map<UUID, DeathRecord> restored) {
+        records.clear();
+        records.putAll(restored);
     }
 
     public synchronized int count(UUID playerUuid) {
@@ -45,5 +53,10 @@ public final class DeathCounterState {
     }
 
     public record DeathRecord(UUID playerUuid, String playerName, int deaths) {
+        public DeathRecord {
+            if (playerUuid == null || playerName == null || playerName.isBlank() || deaths < 0) {
+                throw new IllegalArgumentException("Invalid death counter");
+            }
+        }
     }
 }

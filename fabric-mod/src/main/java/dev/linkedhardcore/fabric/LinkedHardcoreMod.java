@@ -6,6 +6,7 @@ import dev.linkedhardcore.fabric.death.TransferCountdown;
 import dev.linkedhardcore.fabric.net.ProxyMessenger;
 import dev.linkedhardcore.fabric.status.StatusFileWriter;
 import net.fabricmc.api.DedicatedServerModInitializer;
+import net.fabricmc.fabric.api.entity.event.v1.ServerPlayerEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
@@ -16,12 +17,12 @@ import org.slf4j.LoggerFactory;
  * Entry point for the Linked Hardcore mod, installed identically on both backend
  * servers (A and B).
  *
- * <p>Responsibilities (all reporting, no world mutation):
+ * <p>Responsibilities:
  * <ul>
  *   <li>Notify the proxy of any player death (PLAYER_DIED).</li>
  *   <li>On PREPARE_TRANSFER, spectate everyone and run the on-screen countdown,
  *       then signal TRANSFER_READY so the proxy moves everyone.</li>
- *   <li>Respawn players into survival when they join after a transfer.</li>
+ *   <li>Release arrivals from spectator only after a committed ACTIVE assignment.</li>
  *   <li>Write {@code status.json} for the external reset agent + proxy to poll.</li>
  *   <li>Persist world use and publish the executor's world identity plus a new boot identity.</li>
  * </ul>
@@ -53,7 +54,7 @@ public final class LinkedHardcoreMod implements DedicatedServerModInitializer {
 
         StatusFileWriter statusWriter = new StatusFileWriter(config);
         messenger = new ProxyMessenger(config, statusWriter::generationId);
-        TransferCountdown transferCountdown = new TransferCountdown(config, messenger);
+        TransferCountdown transferCountdown = new TransferCountdown(config, messenger, statusWriter);
         messenger.setTransferCountdown(transferCountdown);
 
         messenger.register();
@@ -63,16 +64,17 @@ public final class LinkedHardcoreMod implements DedicatedServerModInitializer {
         // lifecycle snapshot. The proxy will never route a transfer to a stale file.
         final int[] statusHeartbeatTicks = {0};
         ServerLifecycleEvents.SERVER_STARTED.register(server -> {
+            transferCountdown.serverStarted(server);
             writeCurrentStatus(server, statusWriter);
             LOGGER.info("[linkedhardcore] Server started; publishing status");
         });
         ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
-            server.execute(() -> {
-                statusWriter.markWorldUsed();
-                // Persist world use before respawning an arriving player into play.
-                transferCountdown.respawnOnJoin(handler.player);
-                statusWriter.write(server::getPlayerCount);
-            });
+            // JOIN runs on the server thread. Gate the entity before its first tick of play.
+            transferCountdown.respawnOnJoin(handler.player);
+            statusWriter.write(server::getPlayerCount);
+        });
+        ServerPlayerEvents.AFTER_RESPAWN.register((oldPlayer, replacement, alive) -> {
+            transferCountdown.afterRespawn(replacement);
         });
         ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
             writeCurrentStatus(server, statusWriter);

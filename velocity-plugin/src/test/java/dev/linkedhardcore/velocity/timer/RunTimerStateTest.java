@@ -61,6 +61,27 @@ class RunTimerStateTest {
         clock.addAndGet(1000);
         assertEquals(new RunTimerState.Snapshot(3456, true), state.snapshot());
     }
+
+    @Test
+    void repeatedAnonymousStartResetsOnlyAfterAnEnd() {
+        state.startNewRun(true);
+        clock.addAndGet(100);
+        state.startNewRun(true);
+        assertEquals(100, state.snapshot().elapsedMillis());
+        state.endRun();
+        state.startNewRun(true);
+        assertEquals(0, state.snapshot().elapsedMillis());
+    }
+
+    @Test
+    void restoredTimeCannotWrapIntoANegativeCheckpoint() {
+        state.restore(new RunTimerState.Snapshot(Long.MAX_VALUE - 1, false));
+        state.setPlayersOnline(true);
+        clock.addAndGet(100);
+        state.endRun();
+        assertEquals(new RunTimerState.Snapshot(Long.MAX_VALUE, true), state.snapshot());
+    }
+
     @Test
     void replayedCommitDoesNotResetTheNewRunTimerAfterProxyRecovery() {
         state.startNewRun("run-id", true);

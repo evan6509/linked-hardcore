@@ -67,22 +67,35 @@ Proxy behaviour for **world-scoped** deaths (`TransferHandler#onPlayerDied`):
    accepted record stays in the lifecycle journal until the counter store is durable.
 3. Includes every occupied backend in one transfer; if no empty `READY` backend exists,
    sends `WAIT_FOR_SERVER` and holds the transfer pending.
-4. On `TRANSFER_READY` (sent after the countdown), transfers every player to the chosen
-   destination, waits for every connection to succeed, and verifies every source is empty.
-5. Only then flags every vacated source for reset.
+4. After matching replies from the occupied sources, durably capture the players
+   on those sources and reserve the exact destination under `HOLD`.
+5. Confirm arrivals, empty sources, counters, timer and final lifecycle checkpoint
+   before opening the new world. The [reset contract](RESET_CONTRACT.md) requires
+   separate retirement evidence before any wipe.
 
-### `PREPARE_TRANSFER` — opcode `0x02` (proxy → mod)
-
-Tells the Fabric mod to spectate everyone on this server and start the on-screen
-transfer countdown.
+### `PREPARE_TRANSFER` — opcode `0x0d` (proxy → backend)
 
 ```
-byte[1]   opcode = 0x02
+byte[1]   opcode = 0x0d
+byte[16]  transferToken
 ```
 
-The mod sets every online player to spectator and shows a countdown in the action
-bar. When it finishes, the mod sends `TRANSFER_READY`; the proxy then moves
-everyone. Players respawn into play (survival) on arrival at the other server.
+Every reservation gets a new UUID, including retargets and countdown recovery.
+The proxy retries with the same UUID at two-second intervals. A duplicate keeps
+the original deadline. Each backend requires its current `ENDED` assignment
+and matching UUID before spectating the group and starting the countdown.
+The retired one-byte opcode `0x02` has no authority.
+
+### Shared assignment
+
+Velocity atomically publishes `modifier.json` beside the heartbeat. It contains
+`generationId`, `runId`, `modifier` (currently `none`), `state` and an optional
+UUID `transferToken` only for `ENDED` during a countdown. The run ID is stable
+for a world generation. Only `ACTIVE` permits play. `HOLD` protects arrivals,
+`ENDED` freezes sources and `RETIRED` follows durable group commit. A backend
+must already have recorded the run before it can attest retirement.
+Install all components together. The optional server plugin never authorizes
+a reset and reports `resetSupported: false`.
 
 ### `RESET_COMPLETE` — opcode `0x03` (mod → proxy)
 
@@ -144,21 +157,21 @@ generation still current on the receiving backend, removes a durable event.
 Removal itself is atomic and precedes forgetting it. A legacy `ACK` cannot clear
 a world-scoped event; an ACK for a retired generation cannot clear anything.
 
-### `TRANSFER_READY` — opcode `0x05` (mod → proxy)
-
-Sent when the on-screen countdown finishes; signals the proxy to transfer everyone
-now.
+### `TRANSFER_READY` — opcode `0x0e` (backend → proxy)
 
 ```
-byte[1]   opcode = 0x05
+byte[1]   opcode = 0x0e
+byte[16]  transferToken
 ```
 
-Proxy behaviour (`TransferHandler#onTransferReady`): transfers every player on the
-proxy to the chosen destination, then resets only the sources that are confirmed empty.
+A backend retries the matching reply after the deadline while the group is
+protected. Velocity checks the current reservation, reporting source generation
+and destination. Old tokens, legacy `0x05` replies and frames of any other length
+are ignored. Admission at the destination remains gated until group commit.
 
 ### `WAIT_FOR_SERVER` — opcode `0x06` (proxy → mod)
 
-Tells the Fabric mod that no destination server is ready yet; the mod should keep
+Valid only for an `ENDED` assignment without a token. No destination is ready yet, so the mod should keep
 everyone in spectator and show "Waiting for available server" until a server
 becomes ready (the proxy then sends `PREPARE_TRANSFER`).
 
@@ -208,7 +221,7 @@ channel — a misconfigured channel fails silently. To avoid a silent black hole
 
 - Before sending, the mod atomically commits the deceased UUID and generation to
   `config/linkedhardcore/death-outbox.json`, outside resettable worlds. Schema 1
-  records `protocolVersion: 3`, `serverId`, and a `deaths` list of
+  records `protocolVersion: 4` (v3 remains readable), `serverId`, and a `deaths` list of
   `{playerUuid, generationId}`. The event identity is `(backend, generation, player)`;
   encoding it again produces exactly the same `0x09` bytes. A world generation has
   one linked-run termination, so repeated reports for a player in that world are
@@ -271,7 +284,7 @@ Opcodes are stable and must never be reused for a different message. If the
 protocol changes incompatibly, bump a `PROTOCOL_VERSION` constant on both sides
 and document it here.
 
-`PROTOCOL_VERSION` is now 3 on both sides: durable outbox/ACK semantics and refusal
-of unsafe unscoped reports. No opcode was reused or added; `0x09`/`0x0a` keep the
-v2 byte layout. The local outbox schema starts at 1. The companion preparation
-API and Manhunt's generation proof must be installed together as described above.
+`PROTOCOL_VERSION` is 4 on both sides. Death and ACK frames retain their
+v2/v3 bytes. The reservation frames have new opcodes. A v3 durable outbox
+remains readable and is upgraded on the next successful write. Upgrade the
+proxy, backends and executor together after draining prior handoffs.

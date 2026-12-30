@@ -2,6 +2,7 @@ package dev.linkedhardcore.fabric.net;
 
 import dev.linkedhardcore.fabric.config.ModConfig;
 import dev.linkedhardcore.fabric.death.TransferCountdown;
+import dev.linkedhardcore.fabric.status.StatusFileWriter;
 import dev.linkedhardcore.velocity.net.Protocol.DeathCounter;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.fabricmc.loader.api.FabricLoader;
@@ -23,11 +24,13 @@ import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
 
 import java.nio.file.Path;
+import java.nio.file.Files;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static dev.linkedhardcore.velocity.net.Protocol.encodeDeathCounters;
 import static dev.linkedhardcore.velocity.net.Protocol.encodePrepareTransfer;
@@ -73,35 +76,228 @@ class ProxyMessengerTest {
     }
 
     @Test
-    void waitThenTransferSpectatesThePlayerAndSignalsReadyOnceBeforeSurvivalOnArrival() {
-        ServerPlayer player = player(UUID.randomUUID());
-        player.connection = mock(ServerGamePacketListenerImpl.class);
-        when(player.getHealth()).thenReturn(20f);
+    void duplicatePrepareKeepsDeadlineAndLostReadyRetriesWithCurrentCarrier() throws Exception {
+        AtomicLong clock = new AtomicLong();
+        ServerPlayer player = livingPlayer();
         MinecraftServer server = server(player);
-        ProxyMessenger messenger = messenger(new AtomicLong());
-        var countdown = new TransferCountdown(new ModConfig("a", 10, 0), messenger);
-        messenger.setTransferCountdown(countdown);
-
+        ProxyMessenger messenger = messenger(clock);
+        assignment("ENDED", null);
+        var countdown = countdown(server, messenger, clock, 5);
+        UUID token = UUID.randomUUID();
         try (var networking = mockStatic(ServerPlayNetworking.class)) {
+            messenger.handleInbound(server, encodeWaitForServer());
             messenger.handleInbound(server, encodeWaitForServer());
             verify(player).setGameMode(GameType.SPECTATOR);
             var bar = ArgumentCaptor.forClass(ClientboundSetActionBarTextPacket.class);
             verify(player.connection).send(bar.capture());
             assertTrue(bar.getValue().text().getString().contains("Waiting for available server"));
+            assignment("ENDED", token);
+            messenger.handleInbound(server, encodePrepareTransfer(token));
+            clock.set(4_999);
+            messenger.handleInbound(server, encodePrepareTransfer(token));
+            messenger.handleInbound(server, encodeWaitForServer());
             countdown.tick(server);
             networking.verifyNoInteractions();
-
-            messenger.handleInbound(server, encodePrepareTransfer());
+            clock.set(5_000);
             countdown.tick(server);
-            countdown.tick(server);
+            messenger.handleInbound(server, encodePrepareTransfer(token));
+            for (int tick = 0; tick < 20; tick++) countdown.tick(server);
             var ready = ArgumentCaptor.forClass(LinkedHardcorePayload.class);
             networking.verify(() -> ServerPlayNetworking.send(eq(player), ready.capture()), times(1));
-            assertArrayEquals(Protocol.encodeTransferReady(), ready.getValue().data());
-        }
+            assertArrayEquals(Protocol.encodeTransferReady(token), ready.getValue().data());
+            verify(player).setGameMode(GameType.SPECTATOR);
 
-        when(player.gameMode()).thenReturn(GameType.SPECTATOR);
+            ServerPlayer replacement = livingPlayer();
+            when(server.getPlayerList().getPlayers()).thenReturn(List.of(replacement));
+            clock.set(6_000);
+            countdown.tick(server);
+            verify(replacement).setGameMode(GameType.SPECTATOR);
+            networking.verify(() -> ServerPlayNetworking.send(eq(replacement), ready.capture()));
+            assertArrayEquals(Protocol.encodeTransferReady(token), ready.getValue().data());
+            assignment("RETIRED", null);
+            clock.set(7_000);
+            countdown.tick(server);
+            networking.verifyNoMoreInteractions();
+        }
+    }
+
+    @Test
+    void blockedSpectatorTransitionMustSucceedBeforeReady() throws Exception {
+        AtomicLong clock = new AtomicLong();
+        ServerPlayer player = livingPlayer();
+        MinecraftServer server = server(player);
+        ProxyMessenger messenger = messenger(clock);
+        UUID token = UUID.randomUUID();
+        assignment("ENDED", token);
+        var countdown = countdown(server, messenger, clock, 0);
+        doReturn(false).when(player).setGameMode(GameType.SPECTATOR);
+        try (var networking = mockStatic(ServerPlayNetworking.class)) {
+            messenger.handleInbound(server, encodePrepareTransfer(token));
+            countdown.tick(server);
+            networking.verifyNoInteractions();
+            when(player.gameMode()).thenReturn(GameType.SPECTATOR);
+            clock.set(1_000);
+            countdown.tick(server);
+            networking.verify(() -> ServerPlayNetworking.send(eq(player), any(LinkedHardcorePayload.class)));
+        }
+    }
+
+    @Test
+    void delayedPreparationAndWaitCannotOverrideCurrentTokenOrEndAnActiveRun() throws Exception {
+        AtomicLong clock = new AtomicLong();
+        ServerPlayer player = livingPlayer();
+        MinecraftServer server = server(player);
+        ProxyMessenger messenger = messenger(clock);
+        assignment("ACTIVE", null);
+        var countdown = countdown(server, messenger, clock, 2);
+        UUID old = UUID.randomUUID(), current = UUID.randomUUID();
+        try (var networking = mockStatic(ServerPlayNetworking.class)) {
+            messenger.handleInbound(server, encodeWaitForServer());
+            messenger.handleInbound(server, encodePrepareTransfer(old));
+            verify(player, never()).setGameMode(any());
+            assignment("ENDED", old);
+            messenger.handleInbound(server, encodePrepareTransfer(old));
+            clock.set(1_000);
+            assignment("ENDED", current);
+            messenger.handleInbound(server, encodePrepareTransfer(current));
+            messenger.handleInbound(server, encodePrepareTransfer(old));
+            messenger.handleInbound(server, encodeWaitForServer());
+            clock.set(2_000);
+            countdown.tick(server);
+            networking.verifyNoInteractions();
+            clock.set(3_000);
+            countdown.tick(server);
+            var ready = ArgumentCaptor.forClass(LinkedHardcorePayload.class);
+            networking.verify(() -> ServerPlayNetworking.send(eq(player), ready.capture()));
+            assertArrayEquals(Protocol.encodeTransferReady(current), ready.getValue().data());
+            assignment("ENDED", null);
+            clock.set(4_000);
+            countdown.tick(server);
+            networking.verifyNoMoreInteractions();
+        }
+    }
+
+    @Test
+    void pendingDeathFreezesEveryoneIncludingRestartLateJoinsAndReplacementsAndOutlivesAck() throws Exception {
+        AtomicLong clock = new AtomicLong();
+        ServerPlayer survivor = livingPlayer();
+        MinecraftServer server = server(survivor);
+        ProxyMessenger messenger = messenger(clock);
+        assignment("ACTIVE", null);
+        var countdown = countdown(server, messenger, clock, 5);
+        UUID victim = UUID.randomUUID();
+        messenger.preparePlayerDeath(victim); // Companion may crash immediately after this durable seam.
+        verify(survivor).setGameMode(GameType.SPECTATOR);
+        ServerPlayer replacement = livingPlayer();
+        countdown.afterRespawn(replacement);
+        verify(replacement).setGameMode(GameType.SPECTATOR);
+
+        ProxyMessenger recovered = messenger(clock);
+        ServerPlayer join = livingPlayer();
+        server = server(join);
+        var restarted = countdown(server, recovered, clock, 5);
+        restarted.respawnOnJoin(join);
+        verify(join).setGameMode(GameType.SPECTATOR);
+        assertEquals(new DeathOutbox.Death(victim, "world-a"), recovered.preparePlayerDeath(victim));
+        assertThrows(IllegalStateException.class, () -> recovered.preparePlayerDeath(join.getUUID()));
+        recovered.handleInbound(server, ack(victim, "world-a"));
+        assertFalse(recovered.hasPendingDeath());
+        ServerPlayer late = livingPlayer();
+        var afterAck = countdown(server(late), messenger(clock), clock, 5);
+        afterAck.respawnOnJoin(late);
+        verify(late).setGameMode(GameType.SPECTATOR);
+        verify(late, never()).setGameMode(GameType.SURVIVAL);
+    }
+
+    @Test
+    void holdReleasesAutomaticallyButMissingOrChangedAssignmentKeepsPlayersProtected() throws Exception {
+        AtomicLong clock = new AtomicLong();
+        ServerPlayer player = livingPlayer();
+        MinecraftServer server = server(player);
+        ProxyMessenger messenger = messenger(clock);
+        var countdown = countdown(server, messenger, clock, 0);
         countdown.respawnOnJoin(player);
+        verify(player).setGameMode(GameType.SPECTATOR);
+        assignment("HOLD", null);
+        ServerPlayer late = livingPlayer();
+        when(server.getPlayerList().getPlayers()).thenReturn(List.of(player, late));
+        countdown.respawnOnJoin(late);
+        verify(late).setGameMode(GameType.SPECTATOR);
+        clock.set(1_000);
+        countdown.tick(server);
+        verify(player, never()).setGameMode(GameType.SURVIVAL);
+        assignment("ACTIVE", null);
+        clock.set(2_000);
+        countdown.tick(server);
         verify(player).setGameMode(GameType.SURVIVAL);
+        verify(late).setGameMode(GameType.SURVIVAL);
+        Path file = directory.resolve("modifier.json");
+        Files.writeString(file, Files.readString(file).replace("run-a", "other"));
+        clock.set(3_000);
+        countdown.tick(server);
+        verify(player, times(2)).setGameMode(GameType.SPECTATOR);
+        verify(late, times(2)).setGameMode(GameType.SPECTATOR);
+    }
+
+    @Test
+    void killedHeldSpectatorCannotEndDestinationByHookOrCompanionEvenAfterRestart() throws Exception {
+        AtomicLong clock = new AtomicLong();
+        ServerPlayer arrival = livingPlayer();
+        MinecraftServer server = server(arrival);
+        ProxyMessenger messenger = messenger(clock);
+        assignment("HOLD", null);
+        var countdown = countdown(server, messenger, clock, 0);
+        countdown.respawnOnJoin(arrival);
+        assertEquals(GameType.SPECTATOR, arrival.gameMode());
+        try (var networking = mockStatic(ServerPlayNetworking.class)) {
+            when(arrival.getHealth()).thenReturn(0f);
+            messenger.sendPlayerDied(arrival);
+            assertThrows(IllegalStateException.class, () -> messenger.preparePlayerDeath(arrival.getUUID()));
+            assertFalse(messenger.hasPendingDeath());
+            assertFalse(Files.exists(directory.resolve("outbox.json")));
+
+            ServerPlayer replacement = livingPlayer();
+            when(server.getPlayerList().getPlayers()).thenReturn(List.of(replacement));
+            countdown.afterRespawn(replacement);
+            assertEquals(GameType.SPECTATOR, replacement.gameMode());
+            assignment("ACTIVE", null);
+            clock.set(1_000);
+            countdown.tick(server);
+            assertEquals(GameType.SURVIVAL, replacement.gameMode());
+            clock.set(12_000);
+            messenger.checkPendingAcks(server);
+            ProxyMessenger restarted = messenger(clock);
+            var recovered = countdown(server, restarted, clock, 0);
+            recovered.respawnOnJoin(replacement);
+            restarted.checkPendingAcks(server);
+            assertFalse(restarted.hasPendingDeath());
+            assertEquals(GameType.SURVIVAL, replacement.gameMode());
+            assertFalse(com.google.gson.JsonParser.parseString(Files.readString(directory.resolve("world-generation.json")))
+                .getAsJsonObject().get("ended").getAsBoolean());
+            networking.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    void admittedDeathSurvivesMissingAssignmentBeforeNextPoll() throws Exception {
+        AtomicLong clock = new AtomicLong();
+        ServerPlayer player = livingPlayer();
+        MinecraftServer server = server(player);
+        ProxyMessenger messenger = messenger(clock);
+        assignment("ACTIVE", null);
+        var countdown = countdown(server, messenger, clock, 0);
+        countdown.respawnOnJoin(player);
+        Files.delete(directory.resolve("modifier.json"));
+        try (var networking = mockStatic(ServerPlayNetworking.class)) {
+            messenger.sendPlayerDied(player);
+            assertTrue(messenger.hasPendingDeath());
+            assertEquals(player.getUUID(), messenger.preparePlayerDeath(player.getUUID()).playerUuid());
+            assignment("ACTIVE", null);
+            clock.set(1_000);
+            countdown.tick(server);
+            assertEquals(GameType.SPECTATOR, player.gameMode());
+            assertTrue(messenger(clock).hasPendingDeath());
+        }
     }
 
     @Test
@@ -158,17 +354,47 @@ class ProxyMessengerTest {
         ProxyMessenger messenger = messenger(clock);
         try (var networking = mockStatic(ServerPlayNetworking.class)) {
             messenger.sendPlayerDied(deceased);
-            clock.set(10_001);
+            clock.set(1);
             messenger.checkPendingAcks(server);
             networking.verify(() -> ServerPlayNetworking.send(eq(respawned), any(LinkedHardcorePayload.class)));
             when(server.getPlayerList().getPlayers()).thenReturn(List.of());
-            clock.set(20_002);
+            clock.set(2);
             messenger.checkPendingAcks(server);
             when(server.getPlayerList().getPlayers()).thenReturn(List.of(survivor));
-            clock.set(30_003);
+            clock.set(3);
             messenger.checkPendingAcks(server);
             networking.verify(() -> ServerPlayNetworking.send(eq(deceased), any(LinkedHardcorePayload.class)));
             networking.verify(() -> ServerPlayNetworking.send(eq(survivor), any(LinkedHardcorePayload.class)));
+        }
+    }
+
+    @Test
+    void closedCarrierCannotAbortDeathOrReadyRetries() throws Exception {
+        AtomicLong clock = new AtomicLong();
+        ServerPlayer first = livingPlayer();
+        ServerPlayer second = livingPlayer();
+        MinecraftServer server = server(first);
+        ProxyMessenger messenger = messenger(clock);
+        assignment("ACTIVE", null);
+        var countdown = countdown(server, messenger, clock, 0);
+        UUID token = UUID.randomUUID();
+        try (var networking = mockStatic(ServerPlayNetworking.class)) {
+            networking.when(() -> ServerPlayNetworking.send(eq(first), any(LinkedHardcorePayload.class)))
+                .thenThrow(new IllegalStateException("closed carrier"));
+            messenger.sendPlayerDied(first);
+            assertTrue(messenger.hasPendingDeath());
+            assignment("ENDED", token);
+            messenger.handleInbound(server, encodePrepareTransfer(token));
+            countdown.tick(server);
+            networking.verify(() -> ServerPlayNetworking.send(eq(first), any(LinkedHardcorePayload.class)), times(2));
+            when(server.getPlayerList().getPlayers()).thenReturn(List.of(second));
+            messenger.checkPendingAcks(server);
+            clock.set(1_000);
+            countdown.tick(server);
+            var sent = ArgumentCaptor.forClass(LinkedHardcorePayload.class);
+            networking.verify(() -> ServerPlayNetworking.send(eq(second), sent.capture()), times(2));
+            assertArrayEquals(Protocol.encodePlayerDied(first.getUUID(), "world-a"), sent.getAllValues().getFirst().data());
+            assertArrayEquals(Protocol.encodeTransferReady(token), sent.getValue().data());
         }
     }
 
@@ -261,6 +487,40 @@ class ProxyMessengerTest {
             assertThrows(IllegalStateException.class, () -> sender.sendPlayerDied(player(UUID.randomUUID())));
             networking.verifyNoInteractions();
         }
+    }
+
+    private TransferCountdown countdown(MinecraftServer server, ProxyMessenger messenger, AtomicLong clock, int seconds)
+        throws Exception {
+        Path identity = directory.resolve("world-generation.json");
+        if (Files.notExists(identity)) Files.writeString(identity, """
+            {"schemaVersion":2,"serverId":"a","generationId":"world-a","used":false}
+            """);
+        var countdown = new TransferCountdown(new ModConfig("a", 10, seconds), messenger,
+            new StatusFileWriter("a", directory), clock::get);
+        messenger.setTransferCountdown(countdown);
+        countdown.serverStarted(server);
+        return countdown;
+    }
+
+    private void assignment(String state, UUID token) throws Exception {
+        String tokenField = token == null ? "" : ",\"transferToken\":\"" + token + "\"";
+        Files.writeString(directory.resolve("modifier.json"), """
+            {"generationId":"world-a","runId":"run-a","modifier":"none","state":"%s"%s}
+            """.formatted(state, tokenField));
+    }
+
+    private static ServerPlayer livingPlayer() {
+        ServerPlayer player = player(UUID.randomUUID());
+        player.connection = mock(ServerGamePacketListenerImpl.class);
+        player.connection.player = player;
+        when(player.getHealth()).thenReturn(20f);
+        AtomicReference<GameType> mode = new AtomicReference<>(GameType.SURVIVAL);
+        when(player.gameMode()).thenAnswer(ignored -> mode.get());
+        doAnswer(invocation -> {
+            mode.set(invocation.getArgument(0));
+            return true;
+        }).when(player).setGameMode(any());
+        return player;
     }
 
     private ProxyMessenger messenger(AtomicLong clock) {

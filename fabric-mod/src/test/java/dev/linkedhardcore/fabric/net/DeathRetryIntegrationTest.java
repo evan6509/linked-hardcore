@@ -117,6 +117,7 @@ class DeathRetryIntegrationTest {
         ServerPlayer deceased = mock(ServerPlayer.class);
         UUID playerId = UUID.randomUUID();
         when(deceased.getUUID()).thenReturn(playerId);
+        when(player.getUniqueId()).thenReturn(playerId);
         when(deceased.getName()).thenReturn(Component.literal("deceased"));
         AtomicLong clock = new AtomicLong();
         ProxyMessenger sender = new ProxyMessenger(modConfig, () -> "world-alpha", clock::get, directory.resolve("outbox.json"));
@@ -177,9 +178,17 @@ class DeathRetryIntegrationTest {
                 sourcePlayers.set(List.of());
                 ConnectionRequestBuilder.Result result = mock(ConnectionRequestBuilder.Result.class);
                 when(result.isSuccessful()).thenReturn(true);
+                when(result.getAttemptedConnection()).thenReturn(beta);
+                ServerConnection arrived = mock(ServerConnection.class);
+                when(arrived.getServerInfo()).thenReturn(betaInfo);
+                when(player.getCurrentServer()).thenReturn(Optional.of(arrived));
                 return CompletableFuture.completedFuture(result);
             });
-            handler.onTransferReady(source);
+            var assignment = new Gson().fromJson(Files.readString(directory.resolve("alpha/modifier.json")),
+                com.google.gson.JsonObject.class);
+            UUID token = UUID.fromString(assignment.get("transferToken").getAsString());
+            receiver.get().onPluginMessage(new PluginMessageEvent(source, player,
+                dev.linkedhardcore.velocity.net.Protocol.CHANNEL, Protocol.encodeTransferReady(token)));
             assertEquals(1, newRuns.get());
             if (restart) {
                 counters = new DeathCounterState();
@@ -209,6 +218,52 @@ class DeathRetryIntegrationTest {
             assertSame(before, lastFrame.get(), "An ACKed event must stay cleared after backend restart");
             assertEquals(1, newRuns.get(), "Redelivery must not start a second transfer");
         }
+    }
+
+    @org.junit.jupiter.api.Test
+    void offlineLegacyHandoffWaitsForFabricRunAndRetirementEvidence() throws Exception {
+        ProxyServer proxy = mock(ProxyServer.class);
+        var backends = new LinkedHashMap<String, PluginConfig.BackendServer>();
+        Map<String, ServerStatus> statuses = new LinkedHashMap<>();
+        for (String name : List.of("alpha", "beta")) {
+            RegisteredServer server = mock(RegisteredServer.class);
+            var info = new ServerInfo(name, new java.net.InetSocketAddress("localhost", 25566));
+            when(server.getServerInfo()).thenReturn(info);
+            when(server.getPlayersConnected()).thenReturn(List.of());
+            when(proxy.getServer(name)).thenReturn(Optional.of(server));
+            Path dir = directory.resolve(name);
+            publishWorld(dir, name, "world-" + name, name.equals("alpha"));
+            backends.put(name, new PluginConfig.BackendServer(name, name, dir.resolve("status.json").toString()));
+            statuses.put(name, new ServerStatus(name, ServerState.UNAVAILABLE));
+        }
+        var config = new PluginConfig(backends, 1, 60);
+        Path lifecycle = directory.resolve("current-world.json");
+        Files.writeString(lifecycle, new Gson().toJson(Map.of("serverName", "alpha", "generationId", "world-alpha")));
+        var logger = LoggerFactory.getLogger("test");
+        var handler = new TransferHandler(proxy, config, statuses,
+            new dev.linkedhardcore.velocity.reset.FileResetSignaller(config, logger), logger,
+            new DeathCounterState(), ignored -> { }, () -> { }, () -> { }, lifecycle);
+        Path dir = directory.resolve("alpha");
+        var writer = new dev.linkedhardcore.fabric.status.StatusFileWriter("alpha", dir);
+        writer.write(() -> 0);
+        handler.recoverEndedRun(true);
+        handler.pollBackends();
+        Path request = dir.resolve("reset.request.json");
+        assertFalse(Files.exists(request));
+        assertTrue(Files.readString(dir.resolve("modifier.json")).contains("ENDED"));
+        writer.write(() -> 0);
+        handler.pollBackends();
+        assertTrue(Files.readString(dir.resolve("modifier.json")).contains("RETIRED"));
+        assertFalse(Files.exists(request));
+        writer.write(() -> 0);
+        handler.pollBackends();
+        assertEquals(Files.readString(request), Files.readString(dir.resolve("reset.pending.json")));
+        writer.write(() -> 0);
+        var status = com.google.gson.JsonParser.parseString(Files.readString(dir.resolve("status.json"))).getAsJsonObject();
+        var reset = com.google.gson.JsonParser.parseString(Files.readString(request)).getAsJsonObject();
+        assertEquals("resetting", status.get("state").getAsString());
+        assertEquals(reset.get("requestId"), status.get("resettingRequestId"));
+        assertEquals(reset.get("previousRunId"), status.get("retiredRunId"));
     }
 
     private static void publishWorld(Path dir, String id, String generation, boolean used) throws Exception {

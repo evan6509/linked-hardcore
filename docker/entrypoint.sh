@@ -39,65 +39,147 @@ PROXY_DIR="${PROXY_DIR:-$SHARED_DIR/proxy}"
 # Directories listed in docs/RESET_CONTRACT.md that a wipe must remove.
 world_dirs=(world world_nether world_the_end playerdata stats advancements)
 
+# Each proof file is one flat object. A normal jq object parse silently keeps
+# the last duplicate key (e.g. playerCount 1 followed by 0). Read the field
+# events before jq merges them, excluding only the final end-of-object event.
+reset_record() {
+    [ -f "$1" ] && [ ! -L "$1" ] || return 1
+    jq -cen --stream '
+        [inputs] | select((.[-1] | length) == 1)
+        | reduce .[:-1][] as $entry ({};
+            $entry[0][0] as $key
+            | if ($entry | length) != 2 or ($entry[0] | length) != 1
+                or ($key | type) != "string" or has($key)
+              then error("invalid or duplicate field")
+              else .[$key] = $entry[1] end)
+    ' "$1" 2>/dev/null
+}
+
+# Return the evidence we verified, so a different valid request cannot take
+# over while the JVM stops. Only the heartbeat time may advance during stop.
+# "completed" authorizes leftover request cleanup only, never a wipe.
+reset_proof() {
+    local dir="$1/config/linkedhardcore" phase="$2" expected="${3:-null}"
+    local request pending world status=null modifier=null modified=0
+    request=$(reset_record "$dir/reset.request.json") || return 1
+    pending=$(reset_record "$dir/reset.pending.json") || return 1
+    world=$(reset_record "$dir/world-generation.json") || return 1
+    case "$phase" in
+        live|stopped)
+            modifier=$(reset_record "$dir/modifier.json") || return 1
+            if [ "$phase" = live ]; then
+                # GNU stat in the image, BSD stat for disposable macOS fixtures.
+                modified=$(stat -c %Y "$dir/status.json" 2>/dev/null || stat -f %m "$dir/status.json" 2>/dev/null) || return 1
+            fi
+            status=$(reset_record "$dir/status.json") || return 1
+            ;;
+        completed) ;;
+        *) return 1 ;;
+    esac
+    jq -cen --arg id "$SERVER_ID" --arg phase "$phase" --argjson expected "$expected" \
+        --argjson modified "$modified" --argjson r "$request" --argjson pending "$pending" \
+        --argjson w "$world" --argjson s "$status" --argjson m "$modifier" '
+        def nonblank: type == "string" and test("\\S");
+        def backend: .schemaVersion == 2 and .serverId == $id;
+        def agrees($key; $value): (has($key) | not) or .[$key] == $value;
+        # Java Instant emits UTC with optional fractional seconds. Reject
+        # invalid calendar dates even on platforms where strptime rolls over.
+        def instant:
+            capture("^(?<whole>[0-9T:-]+)(?:\\.(?<frac>[0-9]{1,9}))?Z\\z")
+            | (.whole + "Z") as $utc
+            | ($utc | fromdateiso8601) as $seconds
+            | select(($seconds | todateiso8601) == $utc)
+            | $seconds + (("0." + (.frac // "0")) | tonumber);
+        select($r == $pending and ($r | backend) and ($w | backend)
+            and ([$id, $r.requestId, $r.previousGenerationId, $r.previousBootId, $r.previousRunId] | all(nonblank))
+            and $r.requestId != $r.previousGenerationId
+            and ($expected == null or $expected.request == $r))
+        | ($r.requestedAt | instant) as $requested
+        | select($requested <= now + 5)
+        | if $phase == "completed" then
+            select($w.generationId == $r.requestId and $w.completedResetId == $r.requestId
+                and $w.used == false and ($w | agrees("ended"; false)))
+            | {request: $r}
+          else
+            select($w.generationId == $r.previousGenerationId and $w.used == true
+                and $w.ended == true and $w.runId == $r.previousRunId and ($w | agrees("completedResetId"; $w.generationId))
+                and $m.generationId == $w.generationId and $m.runId == $r.previousRunId
+                and $m.modifier == "none" and $m.state == "RETIRED" and ($m | has("transferToken") | not)
+                and ($s | backend) and $s.state == "resetting" and $s.playerCount == 0
+                and ($s | agrees("resetSupported"; true))
+                and $s.worldUsed == true and $s.completedResetId == $w.completedResetId
+                and $s.generationId == $w.generationId and $s.bootId == $r.previousBootId
+                and $s.retiredRunId == $r.previousRunId and $s.resettingRequestId == $r.requestId)
+            | ($s.updatedAt | instant) as $updated
+            | select($updated >= $requested and $updated <= now + 5
+                and ($phase != "live" or ($updated > now - 5 and $modified > now - 5 and $modified <= now + 5)))
+            | {request: $r, world: $w, modifier: $m, status: ($s | del(.updatedAt)), updated: $updated}
+            | select($expected == null or (.updated >= $expected.updated and del(.updated) == ($expected | del(.updated))))
+          end
+    ' 2>/dev/null
+}
+
+reset_is_safe() {
+    reset_proof "$1" live >/dev/null
+}
+
+stopped_reset_proof() {
+    reset_proof "$1" completed || reset_proof "$1" stopped
+}
+
 wipe_world() {
-    local data_dir="$1"
+    local data_dir="$1" proof="$2" d
     for d in "${world_dirs[@]}"; do
         if [ -e "$data_dir/$d" ]; then
-            log "wiping $data_dir/$d"
-            rm -rf "$data_dir/$d"
+            reset_proof "$data_dir" stopped "$proof" >/dev/null || return 1
+            rm -rf -- "$data_dir/$d" || return 1
+            log "wiped $data_dir/$d"
         fi
     done
 }
 
-reset_is_safe() {
-    local data_dir="$1"
-    local dir="$data_dir/config/linkedhardcore"
-    [ -f "$dir/status.json" ] && jq -e --arg id "$SERVER_ID" --slurpfile request "$dir/reset.request.json" '
-        .schemaVersion == 2 and .serverId == $id and .state == "resetting" and .playerCount == 0
-        and ($request[0].schemaVersion == 2) and ($request[0].serverId == $id)
-        and (.generationId == $request[0].previousGenerationId)
-        and (.bootId == $request[0].previousBootId)
-        and ((.updatedAt | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) > (now - 5))
-    ' "$dir/status.json" >/dev/null 2>&1
-}
-
-# Called only with the old JVM stopped. Keep the pending expectation until the
-# proxy observes this exact generation in the new JVM's heartbeat.
+# Only with the JVM stopped. Keep the pending expectation until the proxy
+# observes this exact generation in the new JVM's heartbeat. Propagate every
+# error explicitly, including when called from an if/|| guard.
 complete_world_reset() {
-    local data_dir="$1"
+    local data_dir="$1" proof="${2:-}" temporary
     local dir="$data_dir/config/linkedhardcore"
-    local request="$dir/reset.request.json"
-    jq -e --arg id "$SERVER_ID" '.schemaVersion == 2 and .serverId == $id
-        and (.requestId | type == "string" and length > 0)
-        and (.previousGenerationId | type == "string" and length > 0)
-        and (.previousBootId | type == "string" and length > 0)
-        and (.requestId != .previousGenerationId)' "$request" >/dev/null
-    local generation
-    generation=$(jq -r '.requestId' "$request")
-    wipe_world "$data_dir"
-    jq -n --arg id "$SERVER_ID" --arg generation "$generation" '{
-        schemaVersion: 2, serverId: $id, generationId: $generation,
-        completedResetId: $generation, used: false
-    }' > "$dir/world-generation.json.tmp"
-    mv "$dir/world-generation.json.tmp" "$dir/world-generation.json"
-    rm -f "$dir/status.json"
-    rm -f "$request"
+    if [ -z "$proof" ]; then
+        proof=$(stopped_reset_proof "$data_dir") || return 1
+    fi
+    if jq -e 'has("status")' <<<"$proof" >/dev/null; then
+        reset_proof "$data_dir" stopped "$proof" >/dev/null || return 1
+        temporary=$(mktemp "$dir/world-generation.json.XXXXXX") || return 1
+        if ! jq '.request | {schemaVersion: 2, serverId, generationId: .requestId,
+                completedResetId: .requestId, used: false}' <<<"$proof" > "$temporary" \
+            || ! wipe_world "$data_dir" "$proof" \
+            || ! reset_proof "$data_dir" stopped "$proof" >/dev/null \
+            || ! mv "$temporary" "$dir/world-generation.json"; then
+            rm -f "$temporary"
+            return 1
+        fi
+    fi
+    # A crash after the atomic move must never wipe this generation again.
+    reset_proof "$data_dir" completed "$proof" >/dev/null || return 1
+    rm -f "$dir/status.json" || return 1
+    reset_proof "$data_dir" completed "$proof" >/dev/null || return 1
+    rm -f "$dir/reset.request.json"
 }
 
 initialize_world_identity() {
-    local data_dir="$1"
+    local data_dir="$1" d
     local dir="$data_dir/config/linkedhardcore"
-    mkdir -p "$dir"
+    mkdir -p "$dir" || return 1
     [ ! -e "$dir/world-generation.json" ] || return 0
     local used=false
     for d in "${world_dirs[@]}"; do
         if [ -e "$data_dir/$d" ]; then used=true; fi
     done
     local generation
-    generation=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+    generation=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n') || return 1
     jq -n --arg id "$SERVER_ID" --arg generation "$generation" --argjson used "$used" '{
         schemaVersion: 2, serverId: $id, generationId: $generation, used: $used
-    }' > "$dir/world-generation.json.tmp"
+    }' > "$dir/world-generation.json.tmp" || return 1
     mv "$dir/world-generation.json.tmp" "$dir/world-generation.json"
 }
 
@@ -138,8 +220,27 @@ ensure_mod_config() {
     log "mod config -> serverId=$SERVER_ID transferCountdownSeconds=$TRANSFER_COUNTDOWN_SECONDS ($cfg)"
 }
 
+# With no JVM running, a matching final heartbeat remains evidence even when
+# old. Otherwise preserve the request and let Fabric report its replacement
+# boot so the proxy can rebind it while keeping admission closed.
+prepare_world_at_boot() {
+    local data_dir="$1" proof
+    local dir="$data_dir/config/linkedhardcore"
+    if [ -f "$dir/reset.request.json" ]; then
+        if proof=$(stopped_reset_proof "$data_dir"); then
+            log "resuming verified reset at boot"
+            complete_world_reset "$data_dir" "$proof" || return 1
+        else
+            log "reset proof incomplete at boot; preserving the world and request for reconciliation"
+        fi
+    fi
+    # Never let the proxy act on a previous process's heartbeat.
+    rm -f "$dir/status.json" || return 1
+    initialize_world_identity "$data_dir"
+}
+
 run_server() {
-    local data_dir="$SHARED_DIR/server-$SERVER_ID"
+    local data_dir="$SHARED_DIR/server-$SERVER_ID" proof
     local reset_file="$data_dir/config/linkedhardcore/reset.request.json"
     mkdir -p "$data_dir"
 
@@ -148,18 +249,7 @@ run_server() {
     # config/ and world/ are not part of the bake and are never touched here).
     cp -a "$INSTALL_DIR/." "$data_dir/"
 
-    # A reset request left over from a previous run (e.g. the container was
-    # stopped between kill and wipe) must still be honoured before we boot.
-    if [ -f "$reset_file" ]; then
-        log "reset request present at boot; wiping world before start"
-        complete_world_reset "$data_dir"
-    fi
-
-    # Never boot with a stale status: the proxy's poller must not act on a state
-    # from a previous process. The mod rewrites status.json on SERVER_STARTED.
-    rm -f "$data_dir/config/linkedhardcore/status.json"
-
-    initialize_world_identity "$data_dir"
+    prepare_world_at_boot "$data_dir" || exit 1
     ensure_eula "$data_dir"
     ensure_server_properties "$data_dir"
     ensure_mod_config "$data_dir"
@@ -183,7 +273,7 @@ run_server() {
     # for the server exiting on its own. Either way we exit; the docker restart
     # policy is the orchestrator that brings the container back.
     while true; do
-        if [ -f "$reset_file" ] && reset_is_safe "$data_dir"; then
+        if [ -f "$reset_file" ] && proof=$(reset_proof "$data_dir" live); then
             log "reset requested; stopping server JVM"
             kill -TERM "$server_pid" 2>/dev/null || true
             # Allow up to 30 seconds for a clean stop, then force a hung JVM down.
@@ -196,11 +286,14 @@ run_server() {
                 kill -KILL "$server_pid" 2>/dev/null || true
             fi
             wait "$server_pid" 2>/dev/null || true
-            complete_world_reset "$data_dir"
+            if ! complete_world_reset "$data_dir" "$proof"; then
+                log "reset proof changed or reset failed after shutdown; retaining reset for recovery"
+                exit 1
+            fi
             log "world wiped; exiting for restart"
             exit 0
         elif [ -f "$reset_file" ]; then
-            log "reset requested but players are still present; waiting for a safe status"
+            log "reset requested; waiting for matching retirement and an empty, fresh resetting heartbeat"
         fi
         if ! kill -0 "$server_pid" 2>/dev/null; then
             local code=0

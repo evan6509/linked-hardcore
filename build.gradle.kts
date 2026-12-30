@@ -10,6 +10,7 @@ require(version.toString().matches(Regex("""[0-9]+\.[0-9]+\.[0-9]+"""))) {
 
 subprojects {
     apply(plugin = "java")
+    sourceSets.named("main") { java.srcDir(rootProject.file("common/src/main/java")) }
 
     group = rootProject.group
     version = rootProject.version

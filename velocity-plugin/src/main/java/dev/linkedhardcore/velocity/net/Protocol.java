@@ -40,7 +40,7 @@ import java.util.UUID;
  *      byte  opcode = 0x01
  *      byte[16] playerUuid
  *
- *  [0x02] PREPARE_TRANSFER proxy -> mod
+ *  [0x02] legacy, ignored
  *      byte  opcode = 0x02
  *
  *  [0x03] RESET_COMPLETE   mod -> proxy
@@ -51,7 +51,7 @@ import java.util.UUID;
  *      byte  opcode = 0x04
  *      byte[16] playerUuid
  *
- *  [0x05] TRANSFER_READY   mod -> proxy
+ *  [0x05] legacy, ignored
  *      byte  opcode = 0x05
  *
  *  [0x06] WAIT_FOR_SERVER  proxy -> mod
@@ -62,12 +62,14 @@ import java.util.UUID;
  *
  *  [0x08] RUN_TIMER        proxy -> mod
  *      long elapsedMillis, byte ended (0 or 1)
+ *  [0x09,0x0a] WORLD_PLAYER_DIED, WORLD_ACK: UUID then generation string
+ *  [0x0d,0x0e] scoped PREPARE, READY: reservation UUID
  * </pre>
  */
 public final class Protocol {
 
     public static final String CHANNEL_NAME = "linkedhardcore:main";
-    public static final int PROTOCOL_VERSION = 3;
+    public static final int PROTOCOL_VERSION = 4;
     public static final ChannelIdentifier CHANNEL = MinecraftChannelIdentifier.from(CHANNEL_NAME);
 
     public static final byte OP_PLAYER_DIED = 0x01;
@@ -80,6 +82,9 @@ public final class Protocol {
     public static final byte OP_RUN_TIMER = 0x08;
     public static final byte OP_WORLD_PLAYER_DIED = 0x09;
     public static final byte OP_WORLD_ACK = 0x0a;
+
+    public static final byte OP_SCOPED_PREPARE = 0x0d;
+    public static final byte OP_SCOPED_READY = 0x0e;
 
     private Protocol() {
     }
@@ -99,7 +104,7 @@ public final class Protocol {
         }
 
         public boolean isTransferReady() {
-            return opcode == OP_TRANSFER_READY;
+            return opcode == OP_SCOPED_READY;
         }
     }
 
@@ -120,7 +125,8 @@ public final class Protocol {
                         ? Optional.of(new Inbound(opcode, player, null, generation)) : Optional.empty();
                 }
                 case OP_RESET_COMPLETE -> Optional.of(new Inbound(opcode, null, readString(in), null));
-                case OP_TRANSFER_READY -> Optional.of(new Inbound(opcode, null, null, null));
+                case OP_SCOPED_READY -> data.length == 17
+                    ? Optional.of(new Inbound(opcode, readUuid(in), null, null)) : Optional.empty();
                 default -> {
                     // Unknown opcode — protocol drift between mod and plugin. Surface it rather than silently ignore.
                     yield Optional.empty();
@@ -131,7 +137,16 @@ public final class Protocol {
         }
     }
 
-    /** Encodes PREPARE_TRANSFER (proxy -> mod). */
+    /** A preparation is valid for exactly one reservation. */
+    public static byte[] encodePrepareTransfer(UUID token) {
+        ByteArrayDataOutput out = ByteStreams.newDataOutput();
+        out.writeByte(OP_SCOPED_PREPARE);
+        writeUuid(out, token);
+        return out.toByteArray();
+    }
+
+    /** Legacy test vector only. V4 senders always include a reservation token. */
+    @Deprecated
     public static byte[] encodePrepareTransfer() {
         ByteArrayDataOutput out = ByteStreams.newDataOutput();
         out.writeByte(OP_PREPARE_TRANSFER);
@@ -221,7 +236,7 @@ public final class Protocol {
         }
         byte[] bytes = new byte[length];
         in.readFully(bytes);
-        return new String(bytes, StandardCharsets.UTF_8);
+        return StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString();
     }
 
     /** Minecraft varint (7 bits per byte, high bit = continuation). */
@@ -240,6 +255,7 @@ public final class Protocol {
         int shift = 0;
         while (shift < 35) {
             int b = in.readByte() & 0xFF;
+            if ((shift == 28 && b > 7) || (shift > 0 && b == 0)) throw new IOException("Invalid length");
             value |= (b & 0x7F) << shift;
             if ((b & 0x80) == 0) {
                 return value;

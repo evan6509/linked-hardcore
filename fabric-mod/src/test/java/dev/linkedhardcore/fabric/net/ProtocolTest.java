@@ -13,6 +13,29 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ProtocolTest {
+    @Test
+    void scopedPreparationAndReadyInteroperateWithVelocityAndRequireExactFrames() {
+        assertEquals(4, Protocol.PROTOCOL_VERSION);
+        UUID token = UUID.randomUUID();
+        byte[] prepare = dev.linkedhardcore.velocity.net.Protocol.encodePrepareTransfer(token);
+        assertEquals(0x0d, prepare[0]);
+        assertTrue(Protocol.decode(prepare).isPrepareTransfer());
+        assertEquals(token, Protocol.decode(prepare).playerUuid());
+        for (int size : List.of(1, 16, 18)) {
+            assertFalse(Protocol.decode(java.util.Arrays.copyOf(prepare, size)).isPrepareTransfer());
+        }
+        assertFalse(Protocol.decode(new byte[]{2}).isPrepareTransfer());
+        assertFalse(Protocol.decode(new byte[]{6, 1}).isWaitForServer());
+        assertTrue(Protocol.decode(new byte[]{6}).isWaitForServer());
+
+        byte[] ready = Protocol.encodeTransferReady(token);
+        assertEquals(0x0e, ready[0]);
+        assertEquals(17, ready.length);
+        var received = dev.linkedhardcore.velocity.net.Protocol.decodeInbound(ready).orElseThrow();
+        assertTrue(received.isTransferReady());
+        assertEquals(token, received.playerUuid());
+    }
+
 
     @Test
     void decodesWorldScopedAcknowledgements() {

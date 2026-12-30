@@ -15,17 +15,17 @@ import dev.linkedhardcore.velocity.reset.FileResetSignaller;
 import dev.linkedhardcore.velocity.reset.ResetRequest;
 import dev.linkedhardcore.velocity.reset.ResetSignaller;
 import dev.linkedhardcore.velocity.status.BackendSnapshot;
+import dev.linkedhardcore.common.CheckpointJson;
 import org.slf4j.Logger;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -59,7 +59,9 @@ public final class TransferHandler {
     private final Set<String> publishingResets = new LinkedHashSet<>();
     private final Map<String, String> consumedGenerations = new HashMap<>();
     private final Map<String, String> resetAfterTransfer = new LinkedHashMap<>();
+    private final Map<String, String> resetRunIds = new LinkedHashMap<>();
     private final Path currentWorldFile;
+    private final java.util.function.LongSupplier nanoTime;
     private CurrentWorld currentWorld;
     private String currentRunId;
     private static final Gson GSON = new Gson();
@@ -96,6 +98,15 @@ public final class TransferHandler {
                            Map<String, ServerStatus> servers, ResetSignaller resetSignaller, Logger logger,
                            DeathCounterState deathCounters, Consumer<DeathCounterState> persistDeathCounters,
                            Runnable onRunEnded, Consumer<String> onNewRun, Path currentWorldFile) {
+        this(proxy, config, servers, resetSignaller, logger, deathCounters, persistDeathCounters,
+            onRunEnded, onNewRun, currentWorldFile, System::nanoTime);
+    }
+
+    TransferHandler(ProxyServer proxy, PluginConfig config, Map<String, ServerStatus> servers,
+                    ResetSignaller resetSignaller, Logger logger, DeathCounterState deathCounters,
+                    Consumer<DeathCounterState> persistDeathCounters, Runnable onRunEnded,
+                    Consumer<String> onNewRun, Path currentWorldFile, java.util.function.LongSupplier nanoTime) {
+        this.nanoTime = nanoTime;
         this.currentWorldFile = currentWorldFile;
         this.proxy = proxy;
         this.config = config;
@@ -108,15 +119,16 @@ public final class TransferHandler {
         this.onNewRun = onNewRun;
         loadLifecycle();
         if (pending != null) {
+            markSourcesTransferringLocked(pending.sourceNames);
             if (pending.deathCounter != null) {
                 deathCounters.restore(pending.deathCounter);
                 saveDeathCountersLocked();
             }
-            if (pending.phase != TransferPhase.COMMITTING) onRunEnded.run();
+
+            if (pending.phase != TransferPhase.COMMITTING) endTimerLocked();
         }
     }
 
-    /** Recover an ended timer from the previous flat current-world format during upgrade. */
     public void recoverEndedRun(boolean ended) {
         recoverRunState(ended, null);
     }
@@ -125,74 +137,87 @@ public final class TransferHandler {
         synchronized (transferLock) {
             if (pending != null) return;
             if (currentRunId != null && !currentRunId.equals(timerRunId)) {
-                // A crash can leave the timer checkpoint behind the committed world.
-                // Repair that epoch; do not interpret the old source's ended timer as a death in this world.
                 onNewRun.accept(currentRunId);
                 return;
             }
             if (!ended) return;
-            if (currentWorld == null) throw new IllegalStateException("Ended run has no world identity; restore its current-world.json before routing");
-            pending = new PendingTransfer(Set.of(currentWorld.serverName));
-            pending.sourceGenerations.put(currentWorld.serverName, currentWorld.generationId);
-            checkpointLifecycle();
-            onRunEnded.run();
+            if (currentWorld == null) throw new IllegalStateException("Ended timer needs a current world identity");
+            PendingTransfer recovered = new PendingTransfer(Set.of(currentWorld.serverName));
+            recovered.sourceGenerations.put(currentWorld.serverName, currentWorld.generationId);
+            recovered.sourceRuns.put(currentWorld.serverName, activeRunId(currentWorld.generationId));
+            checkpointLifecycle(recovered);
+            pending = recovered;
+            endTimerLocked();
         }
     }
 
-    /** ACKs a death and starts one serialized transfer for the shared life pool. */
-    public void onPlayerDied(ServerConnection source, UUID playerUuid) {
-        onPlayerDied(source, playerUuid, null);
+    private String activeRunId(String generation) {
+        // Older pointers had a running timer with no run ID. Preserve its elapsed time.
+        return currentRunId == null ? "initial-" + generation : currentRunId;
+    }
+
+    private Path file(String name, String filename) {
+        return Path.of(config.backendServers().get(name).statusFile()).resolveSibling(filename);
+    }
+
+    private void assign(String name, String generation, String runId, RunAssignment.State state, UUID token) {
+        new RunAssignment(generation, runId, state, token).publish(file(name, "modifier.json"));
+    }
+
+    private boolean endTimerLocked() {
+        if (!pending.timerEnded) {
+            try {
+                onRunEnded.run();
+                pending.timerEnded = true;
+            } catch (UncheckedIOException e) {
+                logger.warn("[linkedhardcore] Could not save ended timer. Keeping transfer held for retry", e);
+            }
+        }
+        return pending.timerEnded;
+    }
+
+    private void acknowledge(ServerConnection source, UUID playerUuid, String generationId) {
+        try {
+            source.sendPluginMessage(Protocol.CHANNEL, Protocol.encodeAck(playerUuid, generationId));
+        } catch (RuntimeException e) {
+            logger.warn("[linkedhardcore] Death ACK lost. A generation-scoped retry is safe", e);
+        }
     }
 
     public void onPlayerDied(ServerConnection source, UUID playerUuid, String generationId) {
-        String fromServerName = source.getServerInfo().getName();
-        logger.info("[linkedhardcore] PLAYER_DIED from '{}': player={}", fromServerName, playerUuid);
-
-        boolean deathRecorded = false;
+        String name = source.getServerInfo().getName();
         synchronized (transferLock) {
-            if (!servers.containsKey(fromServerName)) {
-                logger.warn("[linkedhardcore] Ignoring death from unconfigured backend '{}'", fromServerName);
-                return;
-            }
+            if (!servers.containsKey(name) || generationId == null || generationId.isBlank()) return;
             if (pending != null) {
-                // An arrival can die in the destination while the preceding run is still committing.
-                // Leave that new-world event unacknowledged so it can retry after commit.
-                if (generationId != null && !generationId.equals(pending.sourceGenerations.get(fromServerName))) return;
-                source.sendPluginMessage(Protocol.CHANNEL, Protocol.encodeAck(playerUuid, generationId));
-                logger.info("[linkedhardcore] Ignoring PLAYER_DIED from '{}'; transfer already active for {}",
-                    fromServerName, pending.sourceNames);
+                if (generationId.equals(pending.sourceGenerations.get(name))) {
+                    publishEndLocked();
+                    acknowledge(source, playerUuid, generationId);
+                }
                 return;
             }
-            if (generationId != null) {
-                if (retiredGenerationLocked(fromServerName, generationId)) {
-                    source.sendPluginMessage(Protocol.CHANNEL, Protocol.encodeAck(playerUuid, generationId));
-                    return;
-                }
-                BackendSnapshot identity = BackendSnapshot.readIdentity(config.backendServers().get(fromServerName));
-                if (identity == null) return; // A transient identity read failure must leave the event retryable.
-                if (!generationId.equals(identity.generationId())) {
-                    source.sendPluginMessage(Protocol.CHANNEL, Protocol.encodeAck(playerUuid, generationId));
-                    return;
-                }
-            }
-
-            Set<String> sourceNames = activeBackendServers();
-            sourceNames.add(fromServerName);
-            if (!markSourcesTransferringLocked(sourceNames)) {
-                logger.warn("[linkedhardcore] Cannot start transfer from '{}'; a source is resetting", fromServerName);
-                restoreSourceStatesLocked(sourceNames);
+            BackendSnapshot actual = BackendSnapshot.readIdentity(config.backendServers().get(name));
+            if (retiredGenerationLocked(name, generationId)
+                || (actual != null && !actual.generationId().equals(generationId))) {
+                acknowledge(source, playerUuid, generationId);
                 return;
             }
+            if (actual == null || "resetting".equals(actual.state()) || blocked(name)
+                || (currentWorld != null && !currentWorld.equals(new CurrentWorld(name, generationId)))) return;
 
-            PendingTransfer accepted = new PendingTransfer(sourceNames);
-            for (String name : sourceNames) {
-                BackendSnapshot identity = BackendSnapshot.readIdentity(config.backendServers().get(name));
-                if (identity == null) {
-                    restoreSourceStatesLocked(sourceNames);
-                    logger.error("[linkedhardcore] Cannot record the ended world's identity for '{}'", name);
-                    return;
-                }
-                accepted.sourceGenerations.put(name, identity.generationId());
+            Set<String> sources = activeBackendServers();
+            sources.add(name);
+            PendingTransfer accepted = new PendingTransfer(sources);
+            for (String sourceName : sources) {
+                BackendSnapshot identity = BackendSnapshot.readIdentity(config.backendServers().get(sourceName));
+                if (identity == null || "resetting".equals(identity.state()) || blocked(sourceName)
+                    || (sourceName.equals(name) && !generationId.equals(identity.generationId()))) return;
+                String generation = identity.generationId();
+                RunAssignment assignment = RunAssignment.read(file(sourceName, "modifier.json"));
+                if (assignment != null && generation.equals(assignment.generationId())
+                    && (assignment.state() != RunAssignment.State.ACTIVE
+                    || !assignment.runId().equals(activeRunId(generation)))) return;
+                accepted.sourceGenerations.put(sourceName, generation);
+                accepted.sourceRuns.put(sourceName, activeRunId(generation));
             }
             Player player = proxy.getPlayer(playerUuid).orElse(null);
             String playerName = player == null ? deathCounters.snapshot().stream()
@@ -200,24 +225,27 @@ public final class TransferHandler {
                 .findFirst().orElse(playerUuid.toString()) : player.getUsername();
             accepted.deathCounter = new DeathCounterState.DeathRecord(playerUuid, playerName,
                 deathCounters.count(playerUuid) + 1);
-            try {
-                // Publish in-memory acceptance only after the prospective transfer is durable.
-                checkpointLifecycle(accepted);
-            } catch (IllegalStateException e) {
-                restoreSourceStatesLocked(sourceNames);
-                throw e;
-            }
-            pending = accepted;
-            deathCounters.restore(accepted.deathCounter);
-            saveDeathCountersLocked(); // The lifecycle retains this record if the counter store is unavailable.
-            source.sendPluginMessage(Protocol.CHANNEL, Protocol.encodeAck(playerUuid, generationId));
-            deathRecorded = true;
-            onRunEnded.run();
-            attemptTransferLocked();
-        }
 
-        if (deathRecorded) {
-            broadcastCounters();
+            checkpointLifecycle(accepted);
+            pending = accepted;
+            markSourcesTransferringLocked(sources);
+            endTimerLocked();
+            deathCounters.restore(accepted.deathCounter);
+            saveDeathCountersLocked();
+            publishEndLocked();
+            acknowledge(source, playerUuid, generationId);
+            advancePendingLocked();
+        }
+        broadcastCounters();
+    }
+
+    private void publishEndLocked() {
+        for (String name : pending.sourceNames) {
+            String generation = pending.sourceGenerations.get(name);
+            BackendSnapshot identity = BackendSnapshot.readIdentity(config.backendServers().get(name));
+            if (identity == null || !identity.generationId().equals(generation))
+                throw new IllegalStateException("Cannot confirm ended world on " + name);
+            assign(name, generation, pending.sourceRuns.get(name), RunAssignment.State.ENDED, pending.token);
         }
     }
 
@@ -226,9 +254,8 @@ public final class TransferHandler {
         ResetRequest reset = pendingResets.get(name);
         if (reset == null) {
             try {
-                reset = GSON.fromJson(Files.readString(Path.of(config.backendServers().get(name).statusFile())
-                    .resolveSibling("reset.pending.json")), ResetRequest.class);
-            } catch (IOException | com.google.gson.JsonParseException ignored) {
+                reset = CheckpointJson.exact(file(name, "reset.pending.json"), ResetRequest.class);
+            } catch (IOException ignored) {
                 return false;
             }
         }
@@ -236,59 +263,46 @@ public final class TransferHandler {
             && generationId.equals(reset.previousGenerationId());
     }
 
-    /**
-     * Starts proxy connections after a countdown response from one participating
-     * backend. Responses from stale or unrelated countdowns are ignored.
-     */
-    public void onTransferReady(ServerConnection source) {
-        String fromServerName = source.getServerInfo().getName();
-        PendingTransfer transfer;
-        String destinationName;
-
+    public void onTransferReady(ServerConnection source, UUID token) {
+        String name = source.getServerInfo().getName();
         synchronized (transferLock) {
-            if (pending == null || pending.phase != TransferPhase.COUNTDOWN
-                || !pending.sourceNames.contains(fromServerName)) {
-                logger.warn("[linkedhardcore] Ignoring stale TRANSFER_READY from '{}'", fromServerName);
-                return;
-            }
-
-            destinationName = pending.destinationName;
-            ServerStatus destinationStatus = destinationName == null ? null : servers.get(destinationName);
-            if (destinationStatus == null || !isPreparedDestinationLocked(destinationName)) {
-                logger.warn("[linkedhardcore] Countdown destination '{}' is no longer ready; returning to wait state",
-                    destinationName);
-                pending.destinationName = null;
-                pending.phase = TransferPhase.WAITING_FOR_DESTINATION;
-                attemptTransferLocked();
-                return;
-            }
-
-            BackendSnapshot destinationWorld = snapshot(destinationName);
-            if (destinationWorld == null || !destinationWorld.generationId().equals(pending.destinationGenerationId)) {
-                pending.phase = TransferPhase.WAITING_FOR_DESTINATION;
-                attemptTransferLocked();
-                return;
-            }
-            try {
-                checkpointPhaseLocked(TransferPhase.CONNECTING);
-            } catch (IllegalStateException e) {
-                // The backend's countdown response is one-shot. Polling must replay preparation.
-                pending.phase = TransferPhase.WAITING_FOR_DESTINATION;
-                throw e;
-            }
-            transfer = pending;
-        }
-
-        beginConnections(transfer, destinationName);
-    }
-
-    /** All readiness paths, including legacy protocol hints, validate the same durable evidence. */
-    public void onServerReady(String serverName) {
-        synchronized (transferLock) {
-            processResetCleanupLocked();
-            refreshServerLocked(serverName);
+            if (pending == null || pending.phase != TransferPhase.COUNTDOWN || token == null
+                || !token.equals(pending.token) || !pending.sourceNames.contains(name)) return;
+            BackendSnapshot sourceWorld = BackendSnapshot.readIdentity(config.backendServers().get(name));
+            if (sourceWorld == null || !sourceWorld.generationId().equals(pending.sourceGenerations.get(name))) return;
+            pending.ready.add(name);
             advancePendingLocked();
         }
+    }
+
+    public void pollBackends() {
+        synchronized (transferLock) {
+            processResetCleanupLocked();
+            for (String name : config.backendServers().keySet()) refreshServerLocked(name);
+            advancePendingLocked();
+            if (pending == null && currentWorld != null && matches(currentWorld.serverName, currentWorld.generationId)) {
+                activateCurrent();
+            }
+        }
+    }
+
+    public void onServerReady(String serverName) {
+        if (config.backendServers().containsKey(serverName)) pollBackends();
+    }
+
+    private boolean blocked(String name) {
+        return !servers.containsKey(name) || resetAfterTransfer.containsKey(name) || pendingResets.containsKey(name)
+            || resetFileExists(name, "reset.pending.json") || resetFileExists(name, "reset.request.json");
+    }
+
+    private boolean matches(String name, String generation) {
+        if (blocked(name)) return false;
+        BackendSnapshot observed = BackendSnapshot.readContinuation(config.backendServers().get(name), config.statusStaleSeconds());
+        if (observed == null || !generation.equals(observed.generationId()) || "resetting".equals(observed.state())
+            || observed.retiredRunId() != null) return false;
+        String expected = pending == null ? activeRunId(generation)
+            : name.equals(pending.destinationName) ? pending.runId : pending.sourceRuns.get(name);
+        return observed.worldRunId() == null || observed.worldRunId().equals(expected);
     }
 
     /** The old message carries no generation identity; it is only a request to re-read the files. */
@@ -299,17 +313,17 @@ public final class TransferHandler {
     private void refreshServerLocked(String name) {
         ServerStatus status = servers.get(name);
         PluginConfig.BackendServer backend = config.backendServers().get(name);
-        if (status == null || backend == null || status.is(ServerState.TRANSFERRING)) return;
-        if (resetAfterTransfer.containsKey(name) && !pendingResets.containsKey(name)) {
+        if (status == null || backend == null || (pending != null && pending.sourceNames.contains(name))) return;
+        if (resetAfterTransfer.containsKey(name)) {
             status.tryTransition(ServerState.RESETTING, logger);
             return;
         }
         Path dir = Path.of(backend.statusFile()).getParent();
         Path pendingFile = dir.resolve("reset.pending.json");
         ResetRequest expected = pendingResets.get(name);
-        if (Files.exists(pendingFile)) {
+        if (!Files.notExists(pendingFile, LinkOption.NOFOLLOW_LINKS)) {
             try {
-                ResetRequest durable = GSON.fromJson(Files.readString(pendingFile), ResetRequest.class);
+                ResetRequest durable = CheckpointJson.exact(pendingFile, ResetRequest.class);
                 if (durable == null || !durable.validFor(backend.serverId())
                     || (expected != null && !expected.equals(durable))) throw new IOException("Invalid or conflicting reset expectation");
                 expected = durable;
@@ -324,8 +338,12 @@ public final class TransferHandler {
             status.tryTransition(ServerState.UNAVAILABLE, logger);
             return;
         }
-        boolean requestPresent = Files.exists(dir.resolve("reset.request.json"));
+        boolean requestPresent = !Files.notExists(dir.resolve("reset.request.json"), LinkOption.NOFOLLOW_LINKS);
         if (expected != null) {
+            if (protectedFromCleanup(name)) {
+                status.tryTransition(ServerState.UNAVAILABLE, logger);
+                return;
+            }
             if (requestPresent || !snapshot.completes(expected) || !isServerEmpty(name)) {
                 status.tryTransition(ServerState.RESETTING, logger);
                 if (requestPresent && !publishingResets.contains(name)) {
@@ -333,8 +351,20 @@ public final class TransferHandler {
                 }
                 // Retry a failed publication with the same identity. Never replace a
                 // newer on-disk request, or interrupt an executor that has acknowledged it.
-                if (!requestPresent && !snapshot.generationId().equals(expected.requestId()) && !publishingResets.contains(name)) {
-                    publishResetLocked(name, expected);
+                if (!requestPresent && !publishingResets.contains(name) && isServerEmpty(name)
+                    && confirmed(name, expected.previousGenerationId(), expected.previousRunId(), snapshot)
+                    && Files.isRegularFile(pendingFile)) {
+                    ResetRequest retry = expected.withPreviousBootId(snapshot.bootId());
+                    if (!retry.equals(expected)) {
+                        try {
+                            FileResetSignaller.writeAtomic(pendingFile, GSON.toJson(retry));
+                            pendingResets.put(name, retry);
+                        } catch (IOException e) {
+                            logger.warn("[linkedhardcore] Could not rebind missing request for {}", name, e);
+                            return;
+                        }
+                    }
+                    publishResetLocked(name, retry);
                 }
                 return;
             }
@@ -362,10 +392,20 @@ public final class TransferHandler {
         ServerStatus status = servers.get(name);
         BackendSnapshot snapshot = snapshot(name);
         return status != null && status.is(ServerState.READY) && snapshot != null && snapshot.prepared()
+            && snapshot.worldRunId() == null && unassigned(name, snapshot.generationId())
             && !snapshot.generationId().equals(consumedGenerations.get(name)) && isServerEmpty(name)
             && !resetAfterTransfer.containsKey(name)
             && !pendingResets.containsKey(name) && !resetFileExists(name, "reset.pending.json")
             && !resetFileExists(name, "reset.request.json");
+    }
+
+    private boolean unassigned(String name, String generation) {
+        try {
+            RunAssignment prior = RunAssignment.read(file(name, "modifier.json"));
+            return prior == null || !generation.equals(prior.generationId());
+        } catch (IllegalStateException invalid) {
+            return false;
+        }
     }
 
     private BackendSnapshot snapshot(String name) {
@@ -374,25 +414,7 @@ public final class TransferHandler {
     }
 
     private boolean resetFileExists(String name, String file) {
-        return Files.exists(Path.of(config.backendServers().get(name).statusFile()).resolveSibling(file));
-    }
-
-    private void scheduleResetLocked(String name) {
-        if (pendingResets.containsKey(name) || resetFileExists(name, "reset.pending.json")
-            || resetFileExists(name, "reset.request.json")) return;
-        PluginConfig.BackendServer backend = config.backendServers().get(name);
-        BackendSnapshot old = BackendSnapshot.readIdentity(backend);
-        if (old == null) {
-            servers.get(name).tryTransition(ServerState.UNAVAILABLE, logger);
-            logger.error("[linkedhardcore] Cannot identify the old world/boot for reset of '{}'", name);
-            return;
-        }
-        ResetRequest request = ResetRequest.create(backend.serverId(), old.generationId(), old.bootId());
-        // Install the latch BEFORE state changes or publication. The poller uses
-        // this same lock, and the durable copy survives UNAVAILABLE and restarts.
-        pendingResets.put(name, request);
-        servers.get(name).tryTransition(ServerState.RESETTING, logger);
-        publishResetLocked(name, request);
+        return !Files.notExists(file(name, file), LinkOption.NOFOLLOW_LINKS);
     }
 
     private void publishResetLocked(String name, ResetRequest request) {
@@ -409,11 +431,11 @@ public final class TransferHandler {
     /** Repair a publication racing a restart, without changing the reset or world being retired. */
     private void reconcileResetBootLocked(String name, ResetRequest expected, BackendSnapshot snapshot) {
         if (!"resetting".equals(snapshot.state()) || snapshot.playerCount() != 0 || !isServerEmpty(name)
-            || !snapshot.generationId().equals(expected.previousGenerationId())) return;
+            || !confirmed(name, expected.previousGenerationId(), expected.previousRunId(), snapshot)) return;
         Path dir = Path.of(config.backendServers().get(name).statusFile()).getParent();
         try {
-            ResetRequest durable = GSON.fromJson(Files.readString(dir.resolve("reset.pending.json")), ResetRequest.class);
-            ResetRequest published = GSON.fromJson(Files.readString(dir.resolve("reset.request.json")), ResetRequest.class);
+            ResetRequest durable = CheckpointJson.exact(dir.resolve("reset.pending.json"), ResetRequest.class);
+            ResetRequest published = CheckpointJson.exact(dir.resolve("reset.request.json"), ResetRequest.class);
             if (!expected.equals(durable) || published == null || !published.validFor(expected.serverId())
                 || !expected.withPreviousBootId(published.previousBootId()).equals(published)) return;
             ResetRequest rebound = expected.withPreviousBootId(snapshot.bootId());
@@ -422,62 +444,66 @@ public final class TransferHandler {
             FileResetSignaller.writeAtomic(dir.resolve("reset.pending.json"), GSON.toJson(rebound));
             pendingResets.put(name, rebound);
             if (!published.equals(rebound)) publishResetLocked(name, rebound);
-        } catch (IOException | com.google.gson.JsonParseException e) {
+        } catch (IOException e) {
             logger.warn("[linkedhardcore] Could not reconcile reset boot for '{}'; retaining the reset latch", name, e);
         }
     }
 
-    public boolean onBackendJoined(String name) {
+    public boolean onBackendJoined(String name, Player player) {
+        UUID playerId = player.getUniqueId();
         synchronized (transferLock) {
-            // A login approved before a death can finish after the handoff commits.
-            // It must not replace the committed pointer with the retired source.
-            if (resetAfterTransfer.containsKey(name) || pendingResets.containsKey(name)
-                || (config.backendServers().containsKey(name) && (resetFileExists(name, "reset.pending.json")
-                    || resetFileExists(name, "reset.request.json")))
-                || (pending == null && currentWorld != null && !currentWorld.serverName.equals(name))) return false;
-            // Connection futures are fixed once fan-out starts; later source arrivals cannot join them.
-            if (pending != null && pending.sourceNames.contains(name)
-                && pending.phase != TransferPhase.WAITING_FOR_DESTINATION
-                && pending.phase != TransferPhase.COUNTDOWN) return false;
-            if (pending != null && !pending.sourceNames.contains(name)
-                && !(name.equals(pending.destinationName) && (pending.phase == TransferPhase.CONNECTING
-                    || pending.phase == TransferPhase.RECOVERING || pending.phase == TransferPhase.COMMITTING))) return false;
-            ServerStatus status = servers.get(name);
-            PluginConfig.BackendServer backend = config.backendServers().get(name);
-            BackendSnapshot snapshot = backend == null ? null : BackendSnapshot.readIdentity(backend);
-            if (status == null) return false;
-            if (snapshot != null) {
-                consumedGenerations.put(name, snapshot.generationId());
-                if (pending == null) saveCurrentWorld(name, snapshot.generationId());
+            if (blocked(name)) return false;
+            if (pending == null) {
+                if (currentWorld == null || !name.equals(currentWorld.serverName)
+                    || !matches(name, currentWorld.generationId)) return false;
+                activateCurrent();
+                consumedGenerations.put(name, currentWorld.generationId);
+            } else if (pending.sourceNames.contains(name)) {
+                if ((pending.phase != TransferPhase.WAITING_FOR_DESTINATION && pending.phase != TransferPhase.COUNTDOWN)
+                    || !matches(name, pending.sourceGenerations.get(name))) return false;
+                publishEndLocked();
+                sendToSource(name, controlFrame());
+                return true;
+            } else {
+                if (!name.equals(pending.destinationName) || playerId == null
+                    || (pending.phase != TransferPhase.CONNECTING && pending.phase != TransferPhase.RECOVERING
+                        && pending.phase != TransferPhase.COMMITTING) || !heldDestination()) return false;
+                if (pending.arrivals.get(playerId) == player) return true; // Future completed before post-connect.
+                if (!pending.outstanding.contains(playerId)) return false;
+                consumedGenerations.put(name, pending.destinationGenerationId);
+                // A reconnect has no connection future owned by this proxy. Its post-connect
+                // callback is the arrival proof for exactly one interrupted participant.
+                if (pending.phase == TransferPhase.RECOVERING) {
+                    if (pending.reconnects.get(playerId) != player) return false;
+                    pending.outstanding.remove(playerId);
+                    try {
+                        checkpointLifecycle(pending);
+                    } catch (RuntimeException e) {
+                        pending.outstanding.add(playerId);
+                        throw e;
+                    }
+                    pending.arrivals.put(playerId, player);
+                    pending.reconnects.remove(playerId);
+                    advancePendingLocked();
+                }
             }
-            if (!status.is(ServerState.RESETTING) && !status.is(ServerState.TRANSFERRING)) {
-                status.tryTransition(ServerState.LIVE, logger);
-            }
-            if (pending != null && pending.sourceNames.contains(name)) {
-                byte[] frame = pending.phase == TransferPhase.COUNTDOWN
-                    ? Protocol.encodePrepareTransfer() : Protocol.encodeWaitForServer();
-                proxy.getServer(name).ifPresent(server -> server.sendPluginMessage(Protocol.CHANNEL, frame));
-            }
+            servers.get(name).tryTransition(ServerState.LIVE, logger);
             return true;
         }
     }
 
-    /** Resume the persisted current run, including after everybody logs out or the proxy restarts. */
+    private void activateCurrent() {
+        assign(currentWorld.serverName, currentWorld.generationId, activeRunId(currentWorld.generationId),
+            RunAssignment.State.ACTIVE, null);
+    }
+
     public Optional<RegisteredServer> initialServer() {
         synchronized (transferLock) {
-            processResetCleanupLocked();
-            advancePendingLocked();
+            pollBackends();
             if (pending != null) return Optional.empty();
-            for (String name : config.backendServers().keySet()) refreshServerLocked(name);
             if (currentWorld != null) {
-                BackendSnapshot snapshot = snapshot(currentWorld.serverName);
-                ServerStatus status = servers.get(currentWorld.serverName);
-                if (snapshot != null && status != null && (status.is(ServerState.LIVE) || status.is(ServerState.READY))
-                    && snapshot.generationId().equals(currentWorld.generationId)) {
-                    return proxy.getServer(currentWorld.serverName);
-                }
-                // Do not silently start elsewhere when the resumable world is temporarily offline.
-                return Optional.empty();
+                return matches(currentWorld.serverName, currentWorld.generationId)
+                    ? proxy.getServer(currentWorld.serverName) : Optional.empty();
             }
             for (String name : config.backendServers().keySet()) {
                 if (servers.get(name).is(ServerState.LIVE) && !isServerEmpty(name)) return selectInitialServerLocked(name);
@@ -494,50 +520,42 @@ public final class TransferHandler {
         BackendSnapshot snapshot = snapshot(name);
         Optional<RegisteredServer> server = proxy.getServer(name);
         if (snapshot == null || server.isEmpty()) return Optional.empty();
-        saveCurrentWorld(name, snapshot.generationId());
+
+        if (blocked(name) || "resetting".equals(snapshot.state()) || snapshot.retiredRunId() != null
+            || !matches(name, snapshot.generationId())) return Optional.empty();
+        CurrentWorld selected = new CurrentWorld(name, snapshot.generationId());
+        checkpoint(selected, null, null, resetAfterTransfer, resetRunIds);
+        currentWorld = selected;
+        activateCurrent();
         return server;
     }
 
-    /** Gate every new backend connection so resetting worlds cannot acquire players. */
-    public Optional<RegisteredServer> connectionServer(boolean initialConnection, String requestedName) {
+    public Optional<RegisteredServer> connectionServer(Player player, String requestedName) {
         synchronized (transferLock) {
-            if (initialConnection) return initialServer();
-            if (pending != null) {
-                if (pending.phase == TransferPhase.CONNECTING && requestedName.equals(pending.destinationName)
-                    && !pendingResets.containsKey(requestedName)
-                    && !resetFileExists(requestedName, "reset.pending.json")
-                    && !resetFileExists(requestedName, "reset.request.json")) {
-                    BackendSnapshot destination = BackendSnapshot.readContinuation(config.backendServers().get(requestedName), config.statusStaleSeconds());
-                    if (destination != null && !"resetting".equals(destination.state())
-                        && destination.generationId().equals(pending.destinationGenerationId)) {
-                        return proxy.getServer(requestedName);
-                    }
+            boolean initial = player.getCurrentServer().isEmpty();
+            if (pending != null && (pending.phase == TransferPhase.CONNECTING || pending.phase == TransferPhase.RECOVERING)) {
+                if ((initial && pending.phase != TransferPhase.RECOVERING)
+                    || (!initial && !requestedName.equals(pending.destinationName))) return Optional.empty();
+                if (!reservedFor(player.getUniqueId())) return Optional.empty();
+                Optional<RegisteredServer> destination = proxy.getServer(pending.destinationName);
+                if (destination.isPresent() && pending.phase == TransferPhase.RECOVERING) {
+                    pending.reconnects.put(player.getUniqueId(), player);
                 }
-                return Optional.empty();
+                return destination;
             }
-            // Ordinary reconnects/server commands stay in the current run.
-            return initialServer().filter(server -> requestedName.equals(server.getServerInfo().getName()));
+            return initialServer().filter(server -> initial || requestedName.equals(server.getServerInfo().getName()));
         }
     }
 
-    private void saveCurrentWorld(String name, String generationId) {
-        currentWorld = new CurrentWorld(name, generationId);
-        checkpointLifecycle();
+    private boolean reservedFor(UUID playerId) {
+        return playerId != null && pending.outstanding.contains(playerId)
+            && heldDestination();
     }
 
-    private void checkpointLifecycle() {
-        checkpointLifecycle(pending);
-    }
-
-    private void checkpointPhaseLocked(TransferPhase next) {
-        TransferPhase previous = pending.phase;
-        pending.phase = next;
-        try {
-            checkpointLifecycle();
-        } catch (IllegalStateException e) {
-            pending.phase = previous;
-            throw e;
-        }
+    private boolean heldDestination() {
+        return matches(pending.destinationName, pending.destinationGenerationId)
+            && new RunAssignment(pending.destinationGenerationId, pending.runId, RunAssignment.State.HOLD, null)
+                .equals(RunAssignment.read(file(pending.destinationName, "modifier.json")));
     }
 
     private boolean saveDeathCountersLocked() {
@@ -551,10 +569,15 @@ public final class TransferHandler {
     }
 
     private void checkpointLifecycle(PendingTransfer transfer) {
+        checkpoint(currentWorld, currentRunId, transfer, resetAfterTransfer, resetRunIds);
+    }
+
+    private void checkpoint(CurrentWorld world, String runId, PendingTransfer transfer,
+                            Map<String, String> generations, Map<String, String> runs) {
         if (currentWorldFile == null) return;
-        SavedLifecycle body = new SavedLifecycle(1, currentWorld == null ? null : currentWorld.serverName,
-            currentWorld == null ? null : currentWorld.generationId,
-            transfer == null ? null : transfer.save(), Map.copyOf(resetAfterTransfer), currentRunId);
+        SavedLifecycle body = new SavedLifecycle(2, world == null ? null : world.serverName,
+            world == null ? null : world.generationId, transfer == null ? null : transfer.save(),
+            Map.copyOf(generations), runId, Map.copyOf(runs));
         try {
             FileResetSignaller.writeAtomic(currentWorldFile, GSON.toJson(body));
         } catch (IOException e) {
@@ -563,10 +586,16 @@ public final class TransferHandler {
     }
 
     private void loadLifecycle() {
-        if (currentWorldFile == null || !Files.exists(currentWorldFile)) return;
+        if (currentWorldFile == null || Files.notExists(currentWorldFile, LinkOption.NOFOLLOW_LINKS)) return;
         try {
-            SavedLifecycle saved = GSON.fromJson(Files.readString(currentWorldFile), SavedLifecycle.class);
-            if (saved == null || (saved.schemaVersion != 0 && saved.schemaVersion != 1)) throw new IOException("Invalid lifecycle schema");
+            var object = CheckpointJson.object(currentWorldFile);
+            if (!object.has("schemaVersion")) object.addProperty("schemaVersion", 0);
+            SavedLifecycle saved = CheckpointJson.exact(object, SavedLifecycle.class);
+            if (saved == null || (saved.schemaVersion < 0 || saved.schemaVersion > 2)) throw new IOException("Invalid lifecycle schema");
+            if (saved.schemaVersion == 0 && (saved.pendingTransfer != null || saved.resetAfterTransfer != null
+                || saved.runId != null || saved.resetRunIds != null)) throw new IOException("Invalid legacy world pointer");
+            if (saved.schemaVersion == 2 && (saved.resetAfterTransfer == null || saved.resetRunIds == null))
+                throw new IOException("Missing cleanup journal");
             if (saved.serverName != null || saved.generationId != null) {
                 if (!config.backendServers().containsKey(saved.serverName) || saved.generationId == null
                     || saved.generationId.isBlank()) throw new IOException("Invalid current world identity");
@@ -594,12 +623,30 @@ public final class TransferHandler {
                     if (currentRunId != null && !currentRunId.equals(transfer.runId)) throw new IOException("Committed run ID disagrees with current run");
                     currentRunId = transfer.runId;
                 }
+                if (currentWorld != null && transfer.phase != TransferPhase.COMMITTING
+                    && !currentWorld.generationId.equals(transfer.sourceGenerations.get(currentWorld.serverName)))
+                    throw new IOException("Ended current world is missing from sources");
                 pending = new PendingTransfer(transfer.sourceGenerations.keySet());
                 pending.runId = transfer.runId;
                 pending.sourceGenerations.putAll(transfer.sourceGenerations);
                 pending.destinationName = transfer.destinationName;
                 pending.destinationGenerationId = transfer.destinationGenerationId;
                 pending.deathCounter = transfer.deathCounter;
+                if (saved.schemaVersion == 2) {
+                    if (transfer.sourceRuns == null || !validGenerations(transfer.sourceRuns)
+                        || !transfer.sourceRuns.keySet().equals(transfer.sourceGenerations.keySet())
+                        || transfer.outstanding == null || transfer.outstanding.contains(null)
+                        || (transfer.phase != TransferPhase.CONNECTING && transfer.phase != TransferPhase.RECOVERING
+                            && !transfer.outstanding.isEmpty()))
+                        throw new IOException("Invalid transfer participants or source runs");
+                    pending.sourceRuns.putAll(transfer.sourceRuns);
+                    pending.outstanding.addAll(transfer.outstanding);
+                } else {
+                    if (transfer.phase == TransferPhase.CONNECTING || transfer.phase == TransferPhase.RECOVERING)
+                        throw new IOException("Interrupted legacy transfer has no arrival evidence. Reconcile participants before upgrading");
+                    transfer.sourceGenerations.forEach((name, generation) -> pending.sourceRuns.put(name,
+                        transfer.phase == TransferPhase.COMMITTING ? "initial-" + generation : activeRunId(generation)));
+                }
                 pending.phase = switch (transfer.phase) {
                     case COUNTDOWN -> TransferPhase.WAITING_FOR_DESTINATION;
                     case CONNECTING -> TransferPhase.RECOVERING;
@@ -609,6 +656,14 @@ public final class TransferHandler {
             if (saved.resetAfterTransfer != null) {
                 if (!validGenerations(saved.resetAfterTransfer)) throw new IOException("Invalid reset cleanup");
                 resetAfterTransfer.putAll(saved.resetAfterTransfer);
+                if (saved.resetRunIds != null) {
+                    if (!validGenerations(saved.resetRunIds) || !resetAfterTransfer.keySet().containsAll(saved.resetRunIds.keySet()))
+                        throw new IOException("Invalid retired run identities");
+                    resetRunIds.putAll(saved.resetRunIds);
+                }
+                for (String name : resetAfterTransfer.keySet()) {
+                    if (protectedFromCleanup(name)) throw new IOException("Current or reserved world scheduled for cleanup");
+                }
             }
             if (currentWorld == null && pending == null) throw new IOException("Missing current run");
         } catch (Exception e) {
@@ -621,190 +676,275 @@ public final class TransferHandler {
             && entry.getValue() != null && !entry.getValue().isBlank());
     }
 
-    /** Progress an ended run without requiring a player to carry a countdown response. */
     private void advancePendingLocked() {
-        if (pending == null) return;
+        if (pending == null || pending.phase == TransferPhase.CONNECTING) return;
         if (pending.phase == TransferPhase.COMMITTING) {
             finishCommitLocked();
             return;
         }
-        if (pending.phase == TransferPhase.CONNECTING) return; // Active connection futures own completion.
-        if (pending.phase == TransferPhase.WAITING_FOR_DESTINATION) attemptTransferLocked();
-        if (pending == null || !activeBackendServers().isEmpty()) return;
-        if (pending.phase == TransferPhase.COUNTDOWN) {
-            BackendSnapshot destination = snapshot(pending.destinationName);
-            if (!isPreparedDestinationLocked(pending.destinationName) || destination == null
-                || !destination.generationId().equals(pending.destinationGenerationId)) {
-                pending.phase = TransferPhase.WAITING_FOR_DESTINATION;
-                pending.destinationName = null;
-                pending.destinationGenerationId = null;
-                checkpointLifecycle();
-                attemptTransferLocked();
-                if (pending == null) return;
-                destination = pending.phase == TransferPhase.COUNTDOWN ? snapshot(pending.destinationName) : null;
+        publishEndLocked();
+        if (!endTimerLocked()) return;
+        if (pending.phase == TransferPhase.RECOVERING) {
+            if (matches(pending.destinationName, pending.destinationGenerationId)) {
+                holdDestination();
+                if (pending.outstanding.isEmpty()) commitIfSafe();
             }
-            if (destination != null && destination.prepared()
-                && destination.generationId().equals(pending.destinationGenerationId)) {
-                checkpointPhaseLocked(TransferPhase.CONNECTING);
-                completeTransfer(pending, pending.destinationName, true);
-            }
-        } else if (pending.phase == TransferPhase.RECOVERING) {
-            BackendSnapshot destination = snapshot(pending.destinationName);
-            if (destination != null && destination.playerCount() == 0 && !"resetting".equals(destination.state())
-                && destination.generationId().equals(pending.destinationGenerationId)
-                && !resetFileExists(pending.destinationName, "reset.pending.json")
-                && !resetFileExists(pending.destinationName, "reset.request.json")) {
-                checkpointPhaseLocked(TransferPhase.CONNECTING);
-                completeTransfer(pending, pending.destinationName, true);
+            return;
+        }
+
+        if (pending.phase == TransferPhase.COUNTDOWN && !stillPrepared()) {
+            pending.destinationName = null;
+            pending.destinationGenerationId = null;
+            pending.phase = TransferPhase.WAITING_FOR_DESTINATION;
+            pending.token = null;
+            pending.ready.clear();
+            pending.lastSend = 0;
+            // Recovery also forgets any previous countdown and obtains a new token.
+            publishEndLocked();
+        }
+        if (pending.phase == TransferPhase.WAITING_FOR_DESTINATION) {
+            Optional<RegisteredServer> ready = findReadyBackendExcept(pending.sourceNames);
+            if (ready.isPresent()) {
+                String name = ready.get().getServerInfo().getName();
+                BackendSnapshot candidate = snapshot(name);
+                if (candidate != null && candidate.prepared()) {
+                    pending.destinationName = name;
+                    pending.destinationGenerationId = candidate.generationId();
+                    pending.token = UUID.randomUUID();
+                    pending.lastSend = 0;
+                    try {
+                        setPhase(TransferPhase.COUNTDOWN);
+                    } catch (RuntimeException e) {
+                        pending.token = null;
+                        throw e;
+                    }
+                    publishEndLocked();
+                }
             }
         }
+        Set<String> occupied = activeBackendServers();
+        if (pending.phase == TransferPhase.COUNTDOWN && pending.sourceNames.containsAll(occupied)
+            && pending.ready.containsAll(occupied) && stillPrepared()) {
+            beginConnections();
+            return;
+        }
+        long now = nanoTime.getAsLong();
+        if (pending.lastSend == 0 || now - pending.lastSend >= 2_000_000_000L) {
+            pending.lastSend = now;
+            for (String source : pending.sourceNames) sendToSource(source, controlFrame());
+        }
+    }
+
+    private void setPhase(TransferPhase next) {
+        TransferPhase previous = pending.phase;
+        pending.phase = next;
+        try {
+            checkpointLifecycle(pending);
+        } catch (RuntimeException e) {
+            pending.phase = previous;
+            throw e;
+        }
+    }
+
+    private boolean stillPrepared() {
+        if (!isPreparedDestinationLocked(pending.destinationName)) return false;
+        BackendSnapshot candidate = snapshot(pending.destinationName);
+        return candidate != null && candidate.prepared() && candidate.generationId().equals(pending.destinationGenerationId);
+    }
+
+    private byte[] controlFrame() {
+        return pending.token == null ? Protocol.encodeWaitForServer() : Protocol.encodePrepareTransfer(pending.token);
+    }
+
+    private void sendToSource(String name, byte[] frame) {
+        try {
+            proxy.getServer(name).filter(server -> !server.getPlayersConnected().isEmpty())
+                .ifPresent(server -> server.sendPluginMessage(Protocol.CHANNEL, frame));
+        } catch (RuntimeException e) {
+            logger.warn("[linkedhardcore] Will retry transfer message for {}", name, e);
+        }
+    }
+
+    private void holdDestination() {
+        assign(pending.destinationName, pending.destinationGenerationId, pending.runId, RunAssignment.State.HOLD, null);
+    }
+
+    private void beginConnections() {
+        PendingTransfer transfer = pending;
+        RegisteredServer destination = proxy.getServer(transfer.destinationName).orElse(null);
+        if (destination == null) return;
+        Map<UUID, Player> participants = new LinkedHashMap<>();
+        for (String name : transfer.sourceNames) {
+            RegisteredServer server = proxy.getServer(name).orElse(null);
+            if (server == null) return;
+            for (Player player : server.getPlayersConnected()) {
+                UUID id = player.getUniqueId();
+                if (id == null || participants.put(id, player) != null) return;
+            }
+        }
+        transfer.outstanding.clear();
+        transfer.outstanding.addAll(participants.keySet());
+        try {
+            setPhase(TransferPhase.CONNECTING);
+        } catch (RuntimeException failure) {
+            transfer.outstanding.clear();
+            throw failure;
+        }
+        try {
+            holdDestination();
+        } catch (RuntimeException e) {
+            // No request has left this proxy. The durable cohort can reconnect after repair.
+            transfer.phase = TransferPhase.RECOVERING;
+            throw e;
+        }
+        Map<UUID, CompletableFuture<Boolean>> outcomes = new LinkedHashMap<>();
+        for (var entry : participants.entrySet()) {
+            Player player = entry.getValue();
+            try {
+                outcomes.put(entry.getKey(), player.createConnectionRequest(destination).connect()
+                    .thenApply(result -> result != null && result.isSuccessful()
+                        && result.getAttemptedConnection() != null
+                        && transfer.destinationName.equals(result.getAttemptedConnection().getServerInfo().getName())
+                        && player.getCurrentServer().map(c -> transfer.destinationName.equals(c.getServerInfo().getName())).orElse(false))
+                    .exceptionally(error -> false));
+            } catch (RuntimeException e) {
+                logger.warn("[linkedhardcore] Transfer request failed for {}", entry.getKey(), e);
+                outcomes.put(entry.getKey(), CompletableFuture.completedFuture(false));
+            }
+        }
+        CompletableFuture.allOf(outcomes.values().toArray(CompletableFuture[]::new)).whenComplete((unused, error) -> {
+            synchronized (transferLock) {
+                if (pending != transfer || pending.phase != TransferPhase.CONNECTING) return;
+                transfer.phase = TransferPhase.RECOVERING;
+                try {
+                    if (error == null && heldDestination()) {
+                        outcomes.forEach((id, result) -> {
+                            if (Boolean.TRUE.equals(result.getNow(false))) {
+                                transfer.outstanding.remove(id);
+                                transfer.arrivals.put(id, participants.get(id));
+                            }
+                        });
+                    }
+                    if (!transfer.outstanding.isEmpty()) checkpointLifecycle(transfer);
+                    else commitIfSafe();
+                } catch (RuntimeException e) {
+                    logger.error("[linkedhardcore] Transfer held. Polling will retry the checkpoint", e);
+                }
+            }
+        });
+    }
+
+    private void commitIfSafe() {
+        if (!pending.outstanding.isEmpty() || !pending.sourceNames.stream().allMatch(this::isServerEmpty)
+            || !heldDestination()) return;
+        CurrentWorld destination = new CurrentWorld(pending.destinationName, pending.destinationGenerationId);
+        pending.phase = TransferPhase.COMMITTING;
+        try {
+            checkpoint(destination, pending.runId, pending, resetAfterTransfer, resetRunIds);
+        } catch (RuntimeException e) {
+            pending.phase = TransferPhase.RECOVERING;
+            throw e;
+        }
+        currentWorld = destination;
+        currentRunId = pending.runId;
+        finishCommitLocked();
     }
 
     private void finishCommitLocked() {
-        PendingTransfer completed = pending;
-        if (completed.deathCounter != null && !saveDeathCountersLocked()) return;
-        // Idempotent timer start prevents a restart in this commit window from zeroing an active new run.
-        onNewRun.accept(completed.runId);
-        consumedGenerations.put(completed.destinationName, completed.destinationGenerationId);
-        resetAfterTransfer.putAll(completed.sourceGenerations);
+        if (!matches(currentWorld.serverName, currentWorld.generationId)
+            || !pending.sourceNames.stream().allMatch(this::isServerEmpty)) return;
+        holdDestination();
+        if (pending.deathCounter != null && !saveDeathCountersLocked()) return;
+        if (!pending.timerStarted) {
+            onNewRun.accept(pending.runId);
+            pending.timerStarted = true;
+        }
+        Map<String, String> generations = new LinkedHashMap<>(resetAfterTransfer);
+        Map<String, String> runs = new LinkedHashMap<>(resetRunIds);
+        generations.putAll(pending.sourceGenerations);
+        runs.putAll(pending.sourceRuns);
+        checkpoint(currentWorld, currentRunId, null, generations, runs);
+        resetAfterTransfer.putAll(pending.sourceGenerations);
+        resetRunIds.putAll(pending.sourceRuns);
+        consumedGenerations.put(currentWorld.serverName, currentWorld.generationId);
+        servers.get(currentWorld.serverName).tryTransition(ServerState.LIVE, logger);
         pending = null;
-        checkpointLifecycle();
+        activateCurrent();
         processResetCleanupLocked();
     }
 
+    private boolean confirmed(String name, String generation, String run, BackendSnapshot observed) {
+        return observed != null && observed.confirmsRetirement(generation, run)
+            && new RunAssignment(generation, run, RunAssignment.State.RETIRED, null)
+                .equals(RunAssignment.read(file(name, "modifier.json")));
+    }
+
+    private boolean protectedFromCleanup(String name) {
+        return (currentWorld != null && name.equals(currentWorld.serverName))
+            || (pending != null && (pending.sourceNames.contains(name) || name.equals(pending.destinationName)));
+    }
+
     private void processResetCleanupLocked() {
-        boolean changed = false;
-        for (String name : List.copyOf(resetAfterTransfer.keySet())) {
-            if (!isServerEmpty(name)) continue;
-            BackendSnapshot identity = BackendSnapshot.readIdentity(config.backendServers().get(name));
-            if (identity == null) continue; // A booting source is retried when it publishes its actual boot identity.
-            if (!identity.generationId().equals(resetAfterTransfer.get(name))) {
-                resetAfterTransfer.remove(name); // The old generation has already been retired.
-                changed = true;
-                continue;
-            }
-            scheduleResetLocked(name);
-            if (resetFileExists(name, "reset.pending.json")) {
-                resetAfterTransfer.remove(name);
-                changed = true;
+        Map<String, String> keep = new LinkedHashMap<>(resetAfterTransfer);
+        Map<String, String> keepRuns = new LinkedHashMap<>(resetRunIds);
+        for (String name : resetAfterTransfer.keySet()) {
+            if (protectedFromCleanup(name)) throw new IllegalStateException("Conflicting reset cleanup for " + name);
+            servers.get(name).tryTransition(ServerState.RESETTING, logger);
+            String run = resetRunIds.get(name);
+            String generation = resetAfterTransfer.get(name);
+            if (run == null || !isServerEmpty(name) || publishingResets.contains(name)) continue;
+            BackendSnapshot observed = snapshot(name);
+            if (observed == null) continue;
+            try {
+                Path latch = file(name, "reset.pending.json");
+                // A crash may leave both journals, or the executor may have finished before
+                // the lifecycle file was compacted. The matching durable latch takes over.
+                if (Files.notExists(latch, LinkOption.NOFOLLOW_LINKS)) {
+                    if (!generation.equals(observed.generationId()) || resetFileExists(name, "reset.request.json")) continue;
+                    // A legacy/offline handoff can finish before the backend sees its first
+                    // assignment. RETIRED must never be the source of its own run proof.
+                    if (!Boolean.FALSE.equals(observed.resetSupported()) && !run.equals(observed.worldRunId())) {
+                        if (observed.worldRunId() == null) assign(name, generation, run, RunAssignment.State.ENDED, null);
+                        continue;
+                    }
+                    assign(name, generation, run, RunAssignment.State.RETIRED, null);
+                    if (!confirmed(name, generation, run, observed)) continue;
+                    ResetRequest request = pendingResets.computeIfAbsent(name, key ->
+                        ResetRequest.create(observed.serverId(), generation, observed.bootId(), run));
+                    if (!request.previousBootId().equals(observed.bootId())) {
+                        request = request.withPreviousBootId(observed.bootId());
+                        pendingResets.put(name, request);
+                    }
+                    publishResetLocked(name, request);
+                }
+                if (Files.exists(latch)) {
+                    ResetRequest saved = CheckpointJson.exact(latch, ResetRequest.class);
+                    if (saved != null && saved.validFor(observed.serverId()) && generation.equals(saved.previousGenerationId())
+                        && run.equals(saved.previousRunId()) && saved.equals(pendingResets.getOrDefault(name, saved))) {
+                        pendingResets.put(name, saved);
+                        keep.remove(name);
+                        keepRuns.remove(name);
+                    }
+                }
+            } catch (IOException | RuntimeException e) {
+                logger.warn("[linkedhardcore] Cleanup remains pending for {}", name, e);
             }
         }
-        if (changed) checkpointLifecycle();
+        if (!keep.equals(resetAfterTransfer)) {
+            checkpoint(currentWorld, currentRunId, pending, keep, keepRuns);
+            resetAfterTransfer.keySet().retainAll(keep.keySet());
+            resetRunIds.keySet().retainAll(keepRuns.keySet());
+        }
     }
 
     private record CurrentWorld(String serverName, String generationId) { }
     private record SavedLifecycle(int schemaVersion, String serverName, String generationId,
-                                  SavedTransfer pendingTransfer, Map<String, String> resetAfterTransfer, String runId) { }
+                                  SavedTransfer pendingTransfer, Map<String, String> resetAfterTransfer,
+                                  String runId, Map<String, String> resetRunIds) { }
     private record SavedTransfer(String runId, TransferPhase phase, Map<String, String> sourceGenerations,
                                  String destinationName, String destinationGenerationId,
-                                 DeathCounterState.DeathRecord deathCounter) { }
-
-    /** Chooses a ready destination and sends a message to every occupied source backend. */
-    private void attemptTransferLocked() {
-        if (pending == null) {
-            return;
-        }
-
-        Set<String> newlyActive = activeBackendServers();
-        newlyActive.removeAll(pending.sourceNames);
-        if (!newlyActive.isEmpty()) {
-            if (!markSourcesTransferringLocked(newlyActive)) {
-                logger.error("[linkedhardcore] Could not include active backends in the linked transfer: {}", newlyActive);
-                return;
-            } else {
-                for (String name : newlyActive) {
-                    BackendSnapshot identity = BackendSnapshot.readIdentity(config.backendServers().get(name));
-                    if (identity == null) return;
-                    pending.sourceGenerations.put(name, identity.generationId());
-                }
-                pending.sourceNames.addAll(newlyActive);
-            }
-        }
-
-        Optional<RegisteredServer> ready = findReadyBackendExcept(pending.sourceNames);
-        BackendSnapshot candidate = ready.map(server -> snapshot(server.getServerInfo().getName())).orElse(null);
-        if (candidate != null && candidate.prepared()) {
-            pending.destinationName = ready.get().getServerInfo().getName();
-            pending.destinationGenerationId = candidate.generationId();
-            checkpointPhaseLocked(TransferPhase.COUNTDOWN);
-            sendToSourcesLocked(Protocol.encodePrepareTransfer(), "PREPARE_TRANSFER");
-        } else {
-            // Old standby worlds are prepared only when a new run needs one,
-            // never merely because their last player logged out.
-            for (String name : config.backendServers().keySet()) {
-                BackendSnapshot standby = snapshot(name);
-                if (!pending.sourceNames.contains(name) && isServerEmpty(name)
-                    && standby != null && standby.playerCount() == 0 && Boolean.TRUE.equals(standby.worldUsed())
-                    && !pendingResets.containsKey(name) && !resetFileExists(name, "reset.pending.json")
-                    && !resetFileExists(name, "reset.request.json")) {
-                    scheduleResetLocked(name);
-                    break;
-                }
-            }
-            pending.destinationName = null;
-            pending.phase = TransferPhase.WAITING_FOR_DESTINATION;
-            checkpointLifecycle();
-            sendToSourcesLocked(Protocol.encodeWaitForServer(), "WAIT_FOR_SERVER");
-        }
-    }
-
-    private void beginConnections(PendingTransfer transfer, String destinationName) {
-        Optional<RegisteredServer> destination = proxy.getServer(destinationName);
-        if (destination.isEmpty()) {
-            completeTransfer(transfer, destinationName, false);
-            return;
-        }
-
-        List<CompletableFuture<Boolean>> outcomes = new ArrayList<>();
-        for (Player player : proxy.getAllPlayers()) {
-            String currentServer = player.getCurrentServer().map(connection -> connection.getServerInfo().getName()).orElse(null);
-            if (currentServer == null || destinationName.equals(currentServer)) {
-                continue;
-            }
-            outcomes.add(player.createConnectionRequest(destination.get()).connect().handle((result, error) -> {
-                boolean successful = error == null && result != null && result.isSuccessful();
-                if (successful) {
-                    logger.info("[linkedhardcore] Transferred {} to {}", player.getUsername(), destinationName);
-                } else {
-                    logger.warn("[linkedhardcore] Failed to transfer {} to {}: {}", player.getUsername(), destinationName,
-                        error != null ? error : result);
-                }
-                return successful;
-            }));
-        }
-
-        CompletableFuture.allOf(outcomes.toArray(CompletableFuture[]::new)).whenComplete((ignored, error) -> {
-            boolean allSuccessful = error == null && outcomes.stream().allMatch(outcome -> Boolean.TRUE.equals(outcome.getNow(false)));
-            completeTransfer(transfer, destinationName, allSuccessful);
-        });
-    }
-
-    private void completeTransfer(PendingTransfer transfer, String destinationName, boolean connectionsSucceeded) {
-        synchronized (transferLock) {
-            if (pending != transfer || pending.phase != TransferPhase.CONNECTING) {
-                return;
-            }
-
-            boolean sourcesEmpty = transfer.sourceNames.stream().allMatch(this::isServerEmpty);
-            if (!connectionsSucceeded || !sourcesEmpty) {
-                logger.error("[linkedhardcore] Transfer to '{}' did not complete safely (connectionsSucceeded={}, sourcesEmpty={}). "
-                    + "No reset will be signalled; operator intervention may be required.",
-                    destinationName, connectionsSucceeded, sourcesEmpty);
-                restoreSourceStatesLocked(transfer.sourceNames);
-                pending.phase = TransferPhase.RECOVERING;
-                checkpointLifecycle();
-                return;
-            }
-
-            currentWorld = new CurrentWorld(destinationName, transfer.destinationGenerationId);
-            currentRunId = transfer.runId;
-            pending.phase = TransferPhase.COMMITTING;
-            checkpointLifecycle();
-            ServerStatus destinationStatus = servers.get(destinationName);
-            if (destinationStatus != null) destinationStatus.tryTransition(ServerState.LIVE, logger);
-            finishCommitLocked();
-        }
-    }
+                                 DeathCounterState.DeathRecord deathCounter, Map<String, String> sourceRuns,
+                                 Set<UUID> outstanding) { }
 
     private Set<String> activeBackendServers() {
         LinkedHashSet<String> active = new LinkedHashSet<>();
@@ -814,39 +954,26 @@ public final class TransferHandler {
         return active;
     }
 
-    private boolean markSourcesTransferringLocked(Set<String> sourceNames) {
+    private void markSourcesTransferringLocked(Set<String> sourceNames) {
         for (String sourceName : sourceNames) {
             ServerStatus status = servers.get(sourceName);
-            if (status == null || status.is(ServerState.RESETTING) || pendingResets.containsKey(sourceName)
-                || resetFileExists(sourceName, "reset.pending.json") || resetFileExists(sourceName, "reset.request.json")) {
-                return false;
-            }
-            if (!status.is(ServerState.TRANSFERRING)) {
-                status.tryTransition(ServerState.LIVE, logger);
-                if (!status.is(ServerState.LIVE) || !status.tryTransition(ServerState.TRANSFERRING, logger)) {
-                    return false;
-                }
-            }
-        }
-        return true;
-    }
-
-    private void restoreSourceStatesLocked(Set<String> sourceNames) {
-        for (String sourceName : sourceNames) {
-            ServerStatus status = servers.get(sourceName);
-            if (status != null && status.is(ServerState.TRANSFERRING)) {
-                status.tryTransition(ServerState.LIVE, logger);
-            }
+            if (status == null || status.is(ServerState.TRANSFERRING) || blocked(sourceName)) continue;
+            status.tryTransition(ServerState.LIVE, logger);
+            status.tryTransition(ServerState.TRANSFERRING, logger);
         }
     }
 
     private boolean isServerEmpty(String serverName) {
-        return proxy.getServer(serverName).map(server -> server.getPlayersConnected().isEmpty()).orElse(true);
+        return proxy.getServer(serverName).map(server -> server.getPlayersConnected().isEmpty()).orElse(false);
     }
 
     private void broadcastCounters() {
         for (String name : config.backendServers().keySet()) {
-            proxy.getServer(name).ifPresent(server -> DeathCounterBroadcaster.send(server, deathCounters));
+            try {
+                proxy.getServer(name).ifPresent(server -> DeathCounterBroadcaster.send(server, deathCounters));
+            } catch (RuntimeException e) {
+                logger.warn("[linkedhardcore] Could not deliver counters to {}", name, e);
+            }
         }
     }
 
@@ -867,23 +994,6 @@ public final class TransferHandler {
         return Optional.empty();
     }
 
-    private void sendToSourcesLocked(byte[] frame, String messageName) {
-        int sent = 0;
-        for (String sourceName : pending.sourceNames) {
-            Optional<RegisteredServer> source = proxy.getServer(sourceName);
-            if (source.isPresent() && !source.get().getPlayersConnected().isEmpty()) {
-                source.get().sendPluginMessage(Protocol.CHANNEL, frame);
-                sent++;
-            }
-        }
-        if (sent == 0) {
-            logger.warn("[linkedhardcore] {} could not be delivered: no source backend has a player connection", messageName);
-        } else {
-            logger.info("[linkedhardcore] {} sent to {} source backend(s); destination={}",
-                messageName, sent, pending.destinationName);
-        }
-    }
-
     private enum TransferPhase {
         WAITING_FOR_DESTINATION,
         COUNTDOWN,
@@ -895,6 +1005,16 @@ public final class TransferHandler {
     private static final class PendingTransfer {
         private final LinkedHashSet<String> sourceNames;
         private final Map<String, String> sourceGenerations = new LinkedHashMap<>();
+        private final Map<String, String> sourceRuns = new LinkedHashMap<>();
+        private final Set<UUID> outstanding = new LinkedHashSet<>();
+        // Session identities are local. After restart only a new authorized reconnect proves arrival.
+        private final Map<UUID, Player> arrivals = new HashMap<>();
+        private final Map<UUID, Player> reconnects = new HashMap<>();
+        private final Set<String> ready = new LinkedHashSet<>();
+        private UUID token;
+        private long lastSend;
+        private boolean timerEnded;
+        private boolean timerStarted;
         private String runId = UUID.randomUUID().toString();
         private DeathCounterState.DeathRecord deathCounter;
         private String destinationName;
@@ -903,7 +1023,7 @@ public final class TransferHandler {
 
         private SavedTransfer save() {
             return new SavedTransfer(runId, phase, Map.copyOf(sourceGenerations), destinationName,
-                destinationGenerationId, deathCounter);
+                destinationGenerationId, deathCounter, Map.copyOf(sourceRuns), Set.copyOf(outstanding));
         }
 
         private PendingTransfer(Set<String> sourceNames) {

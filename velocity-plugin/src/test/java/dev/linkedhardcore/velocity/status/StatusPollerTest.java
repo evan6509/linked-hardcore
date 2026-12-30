@@ -73,6 +73,21 @@ class StatusPollerTest {
         assertEquals(ServerState.UNAVAILABLE, statuses.get("alpha").state());
     }
 
+    @Test
+    void malformedFlagsOrCountsAreNeverEvidenceOfFreshness() throws Exception {
+        for (String key : List.of("used", "worldUsed", "schemaVersion", "playerCount")) {
+            Path file = directory.resolve(key.equals("used") ? "world-generation.json" : "status.json");
+            for (String bad : List.of("\"false\"", "null", "2.5", "0.5", "4294967296")) {
+                BackendFixture.publish(directory, "a", "world-a", "boot-a", false, 0, null);
+                var data = com.google.gson.JsonParser.parseString(Files.readString(file)).getAsJsonObject();
+                data.add(key, com.google.gson.JsonParser.parseString(bad));
+                Files.writeString(file, data.toString());
+                poller(ServerState.READY, 5).pollOnce();
+                assertEquals(ServerState.UNAVAILABLE, statuses.get("alpha").state(), key + " = " + bad);
+            }
+        }
+    }
+
     private StatusPoller poller(ServerState state, int staleSeconds) {
         ProxyServer proxy = mock(ProxyServer.class);
         RegisteredServer server = mock(RegisteredServer.class);

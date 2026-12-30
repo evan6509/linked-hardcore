@@ -5,6 +5,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.List;
 import java.util.UUID;
 
@@ -44,6 +45,25 @@ class DeathOutboxTest {
     }
 
     @Test
+    void duplicateKeysNeverReplaceCommittedDeathHistory() throws Exception {
+        Path file = directory.resolve("outbox.json");
+        UUID id = UUID.randomUUID();
+        for (String bad : List.of(
+            """
+            {"schemaVersion":1,"protocolVersion":4,"serverId":"a","deaths":[
+              {"playerUuid":"%s","generationId":"world"}],"deaths":[]}
+            """.formatted(id),
+            """
+            {"schemaVersion":1,"protocolVersion":4,"serverId":"a","deaths":[
+              {"playerUuid":"%s","generationId":"world","generationId":"other"}]}
+            """.formatted(id))) {
+            Files.writeString(file, bad);
+            assertThrows(IllegalStateException.class, () -> new DeathOutbox(file, "a"));
+            assertEquals(bad, Files.readString(file));
+        }
+    }
+
+    @Test
     void failedAckIoKeepsTheCommittedEventRetryable() throws Exception {
         Path file = directory.resolve("outbox.json");
         DeathOutbox outbox = new DeathOutbox(file, "a");
@@ -59,6 +79,45 @@ class DeathOutboxTest {
         Files.move(backup, file);
         assertEquals(List.of(event), new DeathOutbox(file, "a").pending());
     }
+    @Test
+    void v3JournalIsIndexedOnceAndReloadsAReplacementEvenWithMatchingSizeAndTime() throws Exception {
+        Path file = directory.resolve("outbox.json");
+        UUID player = UUID.randomUUID();
+        String legacy = """
+            {"schemaVersion":1,"protocolVersion":3,"serverId":"a","deaths":[
+              {"playerUuid":"%s","generationId":"world-a"}]}
+            """.formatted(player);
+        Files.writeString(file, legacy);
+        DeathOutbox outbox = new DeathOutbox(file, "a");
+        var first = outbox.pending();
+        assertEquals(legacy, Files.readString(file));
+        assertSame(first, outbox.pending());
+        assertEquals(first, List.copyOf(outbox.current("world-a")));
+        assertTrue(outbox.current("world-b").isEmpty());
+        var replacement = directory.resolve("replacement");
+        Files.writeString(replacement, legacy.replace("world-a", "world-b"));
+        Files.setLastModifiedTime(replacement, Files.getLastModifiedTime(file));
+        Files.move(replacement, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        outbox.refresh();
+        assertTrue(outbox.current("world-a").isEmpty());
+        assertEquals(List.of(new DeathOutbox.Death(player, "world-b")), outbox.pending());
+        assertTrue(outbox.acknowledge(player, "world-b"));
+        assertTrue(Files.readString(file).contains("\"protocolVersion\":4"));
+        assertTrue(new DeathOutbox(file, "a").pending().isEmpty());
+    }
+
+    @Test
+    void invalidReplacementCannotBecomeTheCommittedSnapshotOrBeOverwritten() throws Exception {
+        Path file = directory.resolve("outbox.json");
+        DeathOutbox outbox = new DeathOutbox(file, "a");
+        DeathOutbox.Death first = outbox.prepare(UUID.randomUUID(), "current");
+        Files.writeString(file, "{broken");
+        assertThrows(IllegalStateException.class, outbox::pending);
+        assertThrows(IllegalStateException.class, () -> outbox.prepare(UUID.randomUUID(), "current"));
+        assertEquals(List.of(first), List.copyOf(outbox.current("current")));
+        assertEquals("{broken", Files.readString(file));
+    }
+
     @Test
     void capacityFailureMustNotCommitAnUnreadableJournal() {
         Path file = directory.resolve("outbox.json");

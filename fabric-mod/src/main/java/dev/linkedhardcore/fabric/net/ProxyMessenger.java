@@ -13,9 +13,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
@@ -46,15 +46,18 @@ public final class ProxyMessenger implements TransferReadyNotifier {
     private final Supplier<String> generationId;
     private final LongSupplier clock;
     private final DeathOutbox outbox;
-    private final Map<DeathOutbox.Death, Long> lastSent = new ConcurrentHashMap<>();
+    private record Attempt(ServerPlayer carrier, long sentAt) { }
+    private final Map<DeathOutbox.Death, Attempt> lastSent = new HashMap<>();
+    private int nextReload;
+    private boolean journalUnavailable;
     private volatile TransferCountdown transferCountdown;
 
     public ProxyMessenger(ModConfig config, Supplier<String> generationId) {
-        this(config, generationId, System::currentTimeMillis, ModConfig.CONFIG_DIR.resolve("death-outbox.json"));
+        this(config, generationId, System::currentTimeMillis, ModConfig.configDirectory().resolve("death-outbox.json"));
     }
 
     ProxyMessenger(ModConfig config, Supplier<String> generationId, LongSupplier clock) {
-        this(config, generationId, clock, ModConfig.CONFIG_DIR.resolve("death-outbox.json"));
+        this(config, generationId, clock, ModConfig.configDirectory().resolve("death-outbox.json"));
     }
 
     public ProxyMessenger(ModConfig config, Supplier<String> generationId, LongSupplier clock, Path outboxFile) {
@@ -94,14 +97,32 @@ public final class ProxyMessenger implements TransferReadyNotifier {
      * ACK entry is our failure detector.
      */
     public void sendPlayerDied(ServerPlayer player) {
-        DeathOutbox.Death death = preparePlayerDeath(player.getUUID());
+        DeathOutbox.Death death = prepareIfPlaying(player.getUUID());
+        if (death == null || lastSent.containsKey(death)) return;
         sendDeath(player, death);
-        LOGGER.info("[linkedhardcore] PLAYER_DIED sent for {}", player.getName().getString());
     }
 
     /** Companion API: commit the exact report before persisting its completion latch. No send. */
     public DeathOutbox.Death preparePlayerDeath(UUID player) {
-        return outbox.prepare(player, generationId.get());
+        DeathOutbox.Death death = prepareIfPlaying(player);
+        if (death == null) throw new IllegalStateException("Cannot commit a new death outside active play");
+        return death;
+    }
+
+    private DeathOutbox.Death prepareIfPlaying(UUID player) {
+        if (transferCountdown != null && !transferCountdown.acceptsDeath()) {
+            // The companion might have crashed after committing this exact intent but before
+            // saving its own completion latch. Do not manufacture an intent while protected.
+            outbox.refresh();
+            DeathOutbox.Death existing = new DeathOutbox.Death(player, generationId.get());
+            return outbox.current(existing.generationId()).contains(existing) ? existing : null;
+        }
+        try {
+            return outbox.prepare(player, generationId.get());
+        } finally {
+            // Freeze the group even if the journal failed and the caller must abort completion.
+            if (transferCountdown != null) transferCountdown.recordDeath();
+        }
     }
 
     public String currentGenerationId() {
@@ -109,9 +130,18 @@ public final class ProxyMessenger implements TransferReadyNotifier {
     }
 
     private void sendDeath(ServerPlayer carrier, DeathOutbox.Death death) {
-        lastSent.put(death, clock.getAsLong());
-        ServerPlayNetworking.send(carrier, new LinkedHardcorePayload(
-            Protocol.encodePlayerDied(death.playerUuid(), death.generationId())));
+        lastSent.put(death, new Attempt(carrier, clock.getAsLong()));
+        sendRetryable(carrier, Protocol.encodePlayerDied(death.playerUuid(), death.generationId()));
+    }
+
+    private static void sendRetryable(ServerPlayer carrier, byte[] frame) {
+        try {
+            ServerPlayNetworking.send(carrier, new LinkedHardcorePayload(frame));
+        } catch (RuntimeException error) {
+            // The selected connection can close between lookup and send. Neither the pending
+            // death nor the reservation deadline depends on a successful first attempt.
+            LOGGER.warn("[linkedhardcore] Could not send opcode {}. Will retry: {}", frame[0], error.toString());
+        }
     }
 
     /**
@@ -122,14 +152,9 @@ public final class ProxyMessenger implements TransferReadyNotifier {
      * Without a carrier, the proxy progresses offline handoffs through polling.
      */
     @Override
-    public void notifyTransferReady(MinecraftServer server) {
-        byte[] frame = Protocol.encodeTransferReady();
-        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
-            ServerPlayNetworking.send(player, new LinkedHardcorePayload(frame));
-            LOGGER.info("[linkedhardcore] TRANSFER_READY sent");
-            return;
-        }
-        LOGGER.warn("[linkedhardcore] No connected player to carry TRANSFER_READY; transfer will not happen");
+    public void notifyTransferReady(MinecraftServer server, UUID token) {
+        var players = server.getPlayerList().getPlayers();
+        if (!players.isEmpty()) sendRetryable(players.getFirst(), Protocol.encodeTransferReady(token));
     }
 
     /**
@@ -154,22 +179,48 @@ public final class ProxyMessenger implements TransferReadyNotifier {
      * player entity, and another player can carry the event after a disconnect.
      */
     public void checkPendingAcks(MinecraftServer server) {
+        if (--nextReload <= 0) {
+            try {
+                hasPendingDeath();
+            } catch (IllegalStateException error) {
+                return; // A validated replacement is required before retrying.
+            }
+        }
+        if (journalUnavailable) return;
+        var pending = outbox.current(generationId.get());
+        if (!lastSent.isEmpty()) lastSent.keySet().retainAll(pending);
+        if (pending.isEmpty()) return;
+        if (transferCountdown != null) transferCountdown.recordDeath();
+        var playerList = server.getPlayerList();
+        var players = playerList.getPlayers();
+        if (players.isEmpty()) {
+            lastSent.clear();
+            return;
+        }
         long now = clock.getAsLong();
         long timeout = config.ackTimeoutSeconds() * 1000L;
-        String currentGeneration = generationId.get();
-        var pending = outbox.pending();
-        lastSent.keySet().retainAll(pending);
         for (DeathOutbox.Death death : pending) {
-            // Reset metadata and outbox are outside the world. Keep a retired
-            // generation quarantined; never replay it into its replacement world.
-            if (!death.generationId().equals(currentGeneration)) continue;
-            Long sentAt = lastSent.get(death);
-            if (sentAt != null && now - sentAt <= timeout) continue;
-            var players = server.getPlayerList().getPlayers();
-            ServerPlayer carrier = players.stream().filter(player -> death.playerUuid().equals(player.getUUID()))
-                .findFirst().orElse(players.isEmpty() ? null : players.getFirst());
-            if (carrier != null) sendDeath(carrier, death);
-            // With no carrier, leave both the durable event and immediate retry eligibility intact.
+            ServerPlayer carrier = playerList.getPlayer(death.playerUuid());
+            if (carrier == null) carrier = players.getFirst();
+            Attempt attempt = lastSent.get(death);
+            if (attempt == null || attempt.carrier != carrier || now - attempt.sentAt >= timeout) {
+                sendDeath(carrier, death);
+            }
+        }
+    }
+
+    @Override
+    public boolean hasPendingDeath() {
+        nextReload = 20;
+        try {
+            outbox.refresh();
+            boolean pending = !outbox.current(generationId.get()).isEmpty();
+            journalUnavailable = false;
+            return pending;
+        } catch (IllegalStateException error) {
+            if (!journalUnavailable) LOGGER.error("[linkedhardcore] Cannot verify pending deaths", error);
+            journalUnavailable = true;
+            throw error;
         }
     }
 
@@ -177,10 +228,17 @@ public final class ProxyMessenger implements TransferReadyNotifier {
         Protocol.Inbound msg = Protocol.decode(data);
         if (msg.isAck() && msg.playerUuid() != null) {
             // A legacy ACK or an ACK for a retired world cannot clear an event.
-            if (generationId.get().equals(msg.generationId())
-                && outbox.acknowledge(msg.playerUuid(), msg.generationId())) {
-                lastSent.remove(new DeathOutbox.Death(msg.playerUuid(), msg.generationId()));
-                LOGGER.info("[linkedhardcore] Durable ACK received for {} in {}", msg.playerUuid(), msg.generationId());
+            try {
+                if (!generationId.get().equals(msg.generationId())) return;
+                DeathOutbox.Death event = new DeathOutbox.Death(msg.playerUuid(), msg.generationId());
+                if (!hasPendingDeath() || !outbox.current(msg.generationId()).contains(event)) return;
+                if (transferCountdown != null) transferCountdown.checkpointDeath();
+                if (outbox.acknowledge(msg.playerUuid(), msg.generationId())) {
+                    lastSent.remove(event);
+                    LOGGER.info("[linkedhardcore] Durable ACK received for {} in {}", msg.playerUuid(), msg.generationId());
+                }
+            } catch (IllegalStateException error) {
+                LOGGER.warn("[linkedhardcore] Retaining death until its ACK can be committed", error);
             }
             return;
         }
@@ -194,13 +252,11 @@ public final class ProxyMessenger implements TransferReadyNotifier {
             return;
         }
         if (msg.isWaitForServer()) {
-            LOGGER.info("[linkedhardcore] WAIT_FOR_SERVER received");
-            transferCountdown.waitForServer(server);
+            if (transferCountdown != null) transferCountdown.waitForServer(server);
             return;
         }
         if (msg.isPrepareTransfer()) {
-            LOGGER.info("[linkedhardcore] PREPARE_TRANSFER received");
-            transferCountdown.start(server);
+            if (transferCountdown != null) transferCountdown.start(server, msg.playerUuid());
             return;
         }
         LOGGER.warn("[linkedhardcore] Dropped unrecognized proxy message: opcode=0x{}", Integer.toHexString(msg.opcode()));
