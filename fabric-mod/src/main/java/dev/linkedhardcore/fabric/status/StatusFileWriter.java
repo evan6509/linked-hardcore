@@ -32,6 +32,11 @@ public final class StatusFileWriter {
     private boolean useRequested;
     private boolean endRequested;
     private boolean warned;
+    private java.util.Set<String> installedModifiers = java.util.Set.of();
+
+    public synchronized void setInstalledModifiers(java.util.Set<String> installed) {
+        installedModifiers = java.util.Set.copyOf(installed);
+    }
 
     public StatusFileWriter(ModConfig config) {
         this(config.serverId(), ModConfig.configDirectory());
@@ -135,6 +140,16 @@ public final class StatusFileWriter {
         if (world.runId != null && !world.runId.equals(assignment.runId())) {
             throw new IOException("Assignment run disagrees with world");
         }
+        if (!"none".equals(assignment.modifier()) && !installedModifiers.contains(assignment.modifier()))
+            throw new IOException("Assigned modifier unavailable");
+        Path pin = directory.resolve("admitted-modifier.json");
+        if (!Files.notExists(pin, LinkOption.NOFOLLOW_LINKS)) {
+            Metadata admitted = Metadata.read(pin);
+            if (world.generationId.equals(admitted.string("generationId"))
+                && (!assignment.runId().equals(admitted.string("runId"))
+                    || !assignment.modifier().equals(admitted.string("modifier"))))
+                throw new IOException("Assignment disagrees with admitted run");
+        }
         boolean retiring = assignment.state() == RETIRED;
         if (retiring && world.runId == null) {
             throw new IOException("Retirement cannot establish its own run identity");
@@ -189,7 +204,8 @@ public final class StatusFileWriter {
             String retired = count == 0 && assignment != null && assignment.state() == RETIRED ? world.runId : null;
             Status body = new Status(2, serverId, state, count, Instant.now().toString(),
                 bootId, world.generationId, world.completedResetId, world.used, retired,
-                "resetting".equals(state) ? observedRequest(retired) : null);
+                "resetting".equals(state) ? observedRequest(retired) : null, installedModifiers,
+                dev.linkedhardcore.fabric.net.Protocol.PROTOCOL_VERSION);
             atomicWrite(directory.resolve("status.json"), GSON.toJson(body));
             warned = false;
         } catch (IOException e) {
@@ -224,5 +240,6 @@ public final class StatusFileWriter {
                                    String completedResetId, boolean used, String runId, boolean ended) { }
     private record Status(int schemaVersion, String serverId, String state, int playerCount, String updatedAt,
                           String bootId, String generationId, String completedResetId, boolean worldUsed,
-                          String retiredRunId, String resettingRequestId) { }
+                          String retiredRunId, String resettingRequestId, java.util.Set<String> installedModifiers,
+                          int protocolVersion) { }
 }

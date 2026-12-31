@@ -15,7 +15,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class ProtocolTest {
     @Test
     void scopedPreparationAndReadyInteroperateWithVelocityAndRequireExactFrames() {
-        assertEquals(4, Protocol.PROTOCOL_VERSION);
+        assertEquals(5, Protocol.PROTOCOL_VERSION);
+        assertEquals(Protocol.PROTOCOL_VERSION, dev.linkedhardcore.velocity.net.Protocol.PROTOCOL_VERSION);
         UUID token = UUID.randomUUID();
         byte[] prepare = dev.linkedhardcore.velocity.net.Protocol.encodePrepareTransfer(token);
         assertEquals(0x0d, prepare[0]);
@@ -127,4 +128,14 @@ class ProtocolTest {
         assertTrue(inbound.isDeathCounters());
         assertEquals(List.of(new Protocol.DeathCounter(player, "player-one", 3)), inbound.deathCounters());
     }
+
+    @Test void sharedV4Corpus() throws Exception {
+        for (String line : java.nio.file.Files.readAllLines(java.nio.file.Path.of("../docs/v4-frames.txt"))) {
+            String[] fields = line.split(" ");
+            if (!fields[0].equals("backend")) continue;
+            byte[] frame = java.util.HexFormat.of().parseHex(fields[2]);
+            assertEquals(Boolean.parseBoolean(fields[1]), Protocol.decode(frame).opcode() != 0, line);
+        }
+    }
+
 }

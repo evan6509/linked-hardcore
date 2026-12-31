@@ -48,20 +48,19 @@ A blocked spectator change causes a kick. The normal server rules for items,
 experience, spawn and damage still apply. Starting again preserves world
 progress and inventories as left by those rules.
 
-Keep `life.json` with the installation. Its atomic replacements persist the
-first death and standalone mode restoration by UUID before changing players.
+Keep `life.json` and the `restore/` directory with the installation. The plugin
+saves the first death and records each player's original mode in
+`restore/<uuid>.json` before changing it. Existing spectators stay spectators.
+On upgrade, the plugin imports the previous batch of saved modes from `life.json`.
 Start or stop restores prior modes when players are available, including on
-later joins or respawns. Existing spectators stay spectators. If another
-plugin cancels or redirects a restoration, the saved entry survives until
-the exact original mode is confirmed and player data is saved. A restart
-retries outstanding entries. Players on a shared tick thread have their
-modes recorded together. Separate regions record each mode on its owner
-before changing it. Completed restorations are cleared in batches.
+later joins or respawns. If another plugin cancels or redirects a restoration,
+the saved entry survives until the exact original mode is confirmed and player
+data is saved. Restarts retry outstanding entries.
 Stop and allow restoration to finish before removing the plugin.
 
 ## Optional Velocity backend
 
-Use the protocol v4 Velocity companion from the same release. Use an isolated
+Use the protocol v5 Velocity companion from the same release. Use an isolated
 network and fresh disposable backends. **Do not attach the Docker entrypoint,
 Sisyphus or another reset executor.** This plugin advertises
 `resetSupported: false` and never accepts or acknowledges a reset request.
@@ -105,7 +104,8 @@ Plan for one handoff per available fresh destination.
 
 The backend publishes schema-2 ready/live heartbeats every 20 ticks. First
 arrival permanently consumes readiness before play. The proxy owns
-`modifier.json` beside the status file. It must specify the exact
+`modifier.json` beside the status file. Both files require
+`"protocolVersion":5`. The assignment must specify the exact
 `generationId`, a nonblank `runId`, `"modifier":"none"` and a `state`.
 
 | State | Backend behavior |
@@ -171,7 +171,7 @@ Tests cover descriptor and API linkage, both Spigot JavaPluginLoader
 versions against a mocked server, death and respawn, delayed restoration,
 session replacement, restart, malformed data and protocol compatibility
 with the checkout's shared Velocity messages and heartbeat reader. Tests
-check scoped transfers against v4 byte sequences and the proxy codec,
+check scoped transfers against the retained v4 byte sequences and the proxy codec,
 including stale messages, protected arrivals, conflicting run IDs and
 unacknowledged deaths across restarts.
 The Folia suites drive global and entity schedulers from each matching

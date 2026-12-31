@@ -124,7 +124,7 @@ public final class LinkedHardcorePlugin {
             .aliases("lh")
             .plugin(this)
             .build();
-        proxy.getCommandManager().register(meta, new StatusCommand(proxy, config, servers, deathCounters));
+        proxy.getCommandManager().register(meta, new StatusCommand(proxy, config, servers, deathCounters, transferHandler));
     }
 
     /** A missing/corrupt lifecycle must not fall through to Velocity's default old-world routing. */

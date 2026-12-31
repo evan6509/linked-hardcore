@@ -112,6 +112,8 @@ class StatusFileWriterTest {
         assignment("new-world", "run", "ACTIVE");
         String valid = Files.readString(modifier);
         for (String invalid : List.of("{}", "{broken", valid.replace("none", "unknown"),
+            valid.replace("\"protocolVersion\":5", "\"protocolVersion\":4"),
+            valid.replace("\"protocolVersion\":5,", ""),
             valid.replace("ACTIVE", "active"), valid.replace("\"run\"", "123"),
             valid.replace("}", ",\"transferToken\":\"1-1-1-1-1\"}"),
             valid.replace("}", ",\"transferToken\":\"abcd1234-abcd-4321-abcd-abcdef123456\"}"))) {
@@ -182,7 +184,7 @@ class StatusFileWriterTest {
 
     private void assignment(String generation, String run, String state) throws Exception {
         Files.writeString(directory.resolve("modifier.json"), """
-            {"generationId":"%s","runId":"%s","modifier":"none","state":"%s"}
+            {"protocolVersion":5,"generationId":"%s","runId":"%s","modifier":"none","state":"%s"}
             """.formatted(generation, run, state));
     }
 
@@ -197,5 +199,55 @@ class StatusFileWriterTest {
     private void preparedWorld() throws Exception {
         Files.writeString(directory.resolve("world-generation.json"),
             "{\"schemaVersion\":2,\"serverId\":\"a\",\"generationId\":\"new-world\",\"used\":false}");
+    }
+
+    @Test void placeholderAndStringFlagsNeverProduceFreshEvidence() throws Exception {
+        assertThrows(IllegalArgumentException.class, () -> new StatusFileWriter("change-me", directory));
+        assertFalse(Files.exists(directory.resolve("world-generation.json")));
+        preparedWorld();
+        Path path = directory.resolve("world-generation.json");
+        String bad = Files.readString(path).replace("false", "\"invalid\"");
+        Files.writeString(path, bad);
+        assertThrows(IllegalStateException.class, () -> new StatusFileWriter("a", directory).generationId());
+        assertEquals(bad, Files.readString(path));
+    }
+
+    @Test void unchangedHeartbeatsDoNotReplaceWorldMetadata() throws Exception {
+        preparedWorld();
+        var writer = new StatusFileWriter("a", directory);
+        writer.markWorldUsed();
+        Path path = directory.resolve("world-generation.json");
+        var marker = java.nio.file.attribute.FileTime.fromMillis(1000);
+        Files.setLastModifiedTime(path, marker);
+        for (int i = 0; i < 20; i++) writer.write(() -> 0);
+        assertEquals(marker, Files.getLastModifiedTime(path));
+    }
+
+    @Test void conflictingAdmissionPinBlocksRetirementAndOnlyCurrentBootCanAck() throws Exception {
+        preparedWorld();
+        var writer = new StatusFileWriter("a", directory);
+        assignment("new-world", "run-a", "ACTIVE");
+        writer.write(() -> 1);
+        var request = dev.linkedhardcore.velocity.reset.ResetRequest.create("a", writer.generationId(),
+            status().get("bootId").getAsString(), "run-a");
+        for (String file : List.of("reset.request.json", "reset.pending.json"))
+            Files.writeString(directory.resolve(file), new com.google.gson.Gson().toJson(request));
+        assignment("new-world", "run-a", "RETIRED");
+        Path pin = directory.resolve("admitted-modifier.json");
+        String valid = """
+            {"generationId":"new-world","runId":"run-a","modifier":"none"}
+            """;
+        for (String bad : List.of(valid.replace("run-a", "other"), valid.replace("none", "manhunt"))) {
+            Files.writeString(pin, bad);
+            writer.write(() -> 0);
+            assertFalse(Files.exists(directory.resolve("status.json")));
+        }
+        Files.writeString(pin, valid);
+        writer.write(() -> 1);
+        assertFalse(status().has("resettingRequestId"));
+        writer.write(() -> 0);
+        assertEquals(request.requestId(), status().get("resettingRequestId").getAsString());
+        new StatusFileWriter("a", directory).write(() -> 0);
+        assertFalse(status().has("resettingRequestId"));
     }
 }

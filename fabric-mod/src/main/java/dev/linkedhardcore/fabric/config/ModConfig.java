@@ -34,6 +34,9 @@ public final class ModConfig {
     }
 
     private final String serverId;
+    private boolean sidebar = true;
+
+    public boolean sidebar() { return sidebar; }
     private final int ackTimeoutSeconds;
     private final int transferCountdownSeconds;
 
@@ -75,16 +78,18 @@ public final class ModConfig {
         try {
             if (Files.notExists(file)) {
                 Files.createDirectories(file.getParent());
-                Files.writeString(file, GSON.toJson(new JsonConfig("change-me", 10, 5)), StandardOpenOption.CREATE_NEW);
+                Files.writeString(file, GSON.toJson(new JsonConfig("change-me", 10, 5, true)), StandardOpenOption.CREATE_NEW);
             }
             Metadata raw = Metadata.read(file);
-            return new ModConfig(raw.string("serverId"), raw.integer("ackTimeoutSeconds", 10),
+            ModConfig config = new ModConfig(raw.string("serverId"), raw.integer("ackTimeoutSeconds", 10),
                 raw.integer("transferCountdownSeconds", 5));
+            config.sidebar = raw.bool("sidebar", true);
+            return config;
         } catch (IOException | IllegalArgumentException e) {
             throw new IllegalStateException("Invalid mod config " + file + ": " + e.getMessage(), e);
         }
     }
 
-    private record JsonConfig(String serverId, Integer ackTimeoutSeconds, Integer transferCountdownSeconds) {
+    private record JsonConfig(String serverId, Integer ackTimeoutSeconds, Integer transferCountdownSeconds, boolean sidebar) {
     }
 }

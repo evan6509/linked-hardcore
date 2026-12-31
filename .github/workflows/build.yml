@@ -21,10 +21,10 @@ jobs:
       matrix:
         minecraft: ['26.2', '26.3', '26.4', '26.4.1']
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-java@v6
+      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
         with:
           distribution: temurin
           java-version: '25'
@@ -35,13 +35,13 @@ jobs:
       - run: bash docker/tests/proxy_persistence_test.sh
       - run: python3 docker/tests/proxy_config_test.py
       - run: python3 docker/tests/build_prerequisites_test.py
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linked-hardcore-mc${{ matrix.minecraft }}
           path: build/release/${{ env.MOD_VERSION }}/${{ matrix.minecraft }}/*.jar
           if-no-files-found: error
           overwrite: true
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: test-results-mc${{ matrix.minecraft }}
@@ -54,47 +54,73 @@ jobs:
   server-plugin:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-java@v6
+      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
         with:
           distribution: temurin
           java-version: '25'
       - name: Build and test the shared Spigot, Paper, Purpur and Folia JAR
         run: ./gradlew -p server-plugin --no-daemon --max-workers=1 "-Pmod_version=$MOD_VERSION" clean build
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linked-hardcore-server
           path: server-plugin/build/libs/linked-hardcore-server-${{ env.MOD_VERSION }}.jar
           if-no-files-found: error
           overwrite: true
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: test-results-server
           overwrite: true
           path: server-plugin/build/test-results/
 
-  release:
+  downloads:
     needs: [build, server-plugin]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: linked-hardcore-mc*
           merge-multiple: true
           path: dist
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: linked-hardcore-server
           path: dist
+      - name: Validate and checksum the six tested JARs
+        run: |
+          bash scripts/publish_release.sh --verify-only
+          (cd dist && sha256sum ./*.jar > SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: minecraft-downloads
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  release:
+    needs: downloads
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: minecraft-downloads
+          path: dist
+      - run: (cd dist && sha256sum --check --strict SHA256SUMS)
       - name: Publish verified backend and proxy JARs to GitHub Releases
         env:
           GH_REPO: ${{ github.repository }}

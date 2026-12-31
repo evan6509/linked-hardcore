@@ -23,8 +23,8 @@ class PluginConfigTest {
         Files.writeString(configFile, """
             {
               "backendServers": {
-                "zeta": { "serverId": "z", "statusFile": "/tmp/z-status.json" },
-                "alpha": { "serverId": "a", "statusFile": "/tmp/a-status.json" }
+                "zeta": { "serverId": "z", "statusFile": "/tmp/z/status.json" },
+                "alpha": { "serverId": "a", "statusFile": "/tmp/a/status.json" }
               },
               "statusPollSeconds": 2,
               "statusStaleSeconds": 9
@@ -45,12 +45,23 @@ class PluginConfigTest {
         Files.writeString(configFile, """
             {
               "backendServers": {
-                "one": { "serverId": "same", "statusFile": "/tmp/one.json" },
-                "two": { "serverId": "same", "statusFile": "/tmp/two.json" }
+                "one": { "serverId": "same", "statusFile": "/tmp/one/status.json" },
+                "two": { "serverId": "same", "statusFile": "/tmp/two/status.json" }
               }
             }
             """);
 
         assertThrows(IOException.class, () -> PluginConfig.load(configFile, LoggerFactory.getLogger("test")));
     }
+
+    @Test void statusPathsAreAbsoluteValidAndSeparated() throws IOException {
+        Path file = temporaryDirectory.resolve("config.json");
+        for (String path : java.util.List.of("status.json", "nested/status.json", "/tmp/other/../a/file", "/bad\u0000/path")) {
+            Files.writeString(file, new com.google.gson.Gson().toJson(java.util.Map.of("backendServers",
+                java.util.Map.of("one", java.util.Map.of("serverId", "one", "statusFile", "/tmp/a/status.json"),
+                    "two", java.util.Map.of("serverId", "two", "statusFile", path)))));
+            assertThrows(IOException.class, () -> PluginConfig.load(file, LoggerFactory.getLogger("test")));
+        }
+    }
+
 }

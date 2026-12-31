@@ -3,6 +3,8 @@ package dev.linkedhardcore.fabric.net;
 import io.netty.buffer.Unpooled;
 import io.netty.handler.codec.DecoderException;
 import net.minecraft.network.FriendlyByteBuf;
+import net.minecraft.network.codec.StreamCodec;
+import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.minecraft.resources.Identifier;
 
 import java.util.ArrayList;
@@ -56,12 +58,13 @@ import java.util.UUID;
  *  [0x0a] WORLD_ACK         proxy -> mod, UUID + generation string
  *  [0x0d] PREPARE_TRANSFER  proxy -> mod, reservation UUID
  *  [0x0e] TRANSFER_READY    mod -> proxy, identical reservation UUID
+ *  [0x0b,0x0c] DRAGON_VICTORY, COMPLETION_ACK: UUID then generation string
  * </pre>
  */
 public final class Protocol {
 
     public static final String CHANNEL_NAME = "linkedhardcore:main";
-    public static final int PROTOCOL_VERSION = 4;
+    public static final int PROTOCOL_VERSION = 5;
     public static final Identifier CHANNEL = Identifier.fromNamespaceAndPath("linkedhardcore", "main");
 
     public static final byte OP_PLAYER_DIED = 0x01;
@@ -73,9 +76,11 @@ public final class Protocol {
     public static final byte OP_DEATH_COUNTERS = 0x07;
     public static final byte OP_RUN_TIMER = 0x08;
     public static final byte OP_WORLD_PLAYER_DIED = 0x09;
-    public static final byte OP_WORLD_ACK = 0x0a;
+    public static final byte OP_DRAGON_VICTORY = 0x0b;
+    public static final byte OP_COMPLETION_ACK = 0x0c;
     public static final byte OP_SCOPED_PREPARE = 0x0d;
     public static final byte OP_SCOPED_READY = 0x0e;
+    public static final byte OP_WORLD_ACK = 0x0a;
 
     private Protocol() {
     }
@@ -93,11 +98,15 @@ public final class Protocol {
 
     /** Retry identity: the deceased player and the exact ended world generation. */
     public static byte[] encodePlayerDied(UUID playerUuid, String generationId) {
+        return encodeWorldEvent(OP_WORLD_PLAYER_DIED, playerUuid, generationId);
+    }
+
+    static byte[] encodeWorldEvent(byte opcode, UUID playerUuid, String generationId) {
         if (generationId == null || generationId.isBlank() || generationId.length() > 32_767) {
             throw new IllegalArgumentException("Invalid death world generation");
         }
         FriendlyByteBuf buf = new FriendlyByteBuf(Unpooled.buffer());
-        buf.writeByte(OP_WORLD_PLAYER_DIED);
+        buf.writeByte(opcode);
         buf.writeUUID(playerUuid);
         buf.writeUtf(generationId);
         return drain(buf);
@@ -111,7 +120,6 @@ public final class Protocol {
         return drain(buf);
     }
 
-    /** TRANSFER_READY: echo the exact preparation token after its countdown. */
     public static byte[] encodeTransferReady(UUID token) {
         FriendlyByteBuf buf = new FriendlyByteBuf(Unpooled.buffer());
         buf.writeByte(OP_SCOPED_READY);
@@ -121,6 +129,7 @@ public final class Protocol {
 
     // ---- Decoders (proxy -> mod) ---------------------------------------------
 
+    /** Result of decoding an inbound proxy message. */
     /** A proxy-authoritative death total for one player. */
     public record DeathCounter(UUID playerUuid, String playerName, int deaths) {
     }
@@ -156,32 +165,39 @@ public final class Protocol {
 
     /** Decodes a raw payload frame received from the proxy. */
     public static Inbound decode(byte[] data) {
-        if (data == null || data.length == 0) {
+        if (data == null || data.length == 0 || data.length > 1_048_576) {
             return new Inbound((byte) 0, null, List.of(), null);
         }
         FriendlyByteBuf buf = new FriendlyByteBuf(Unpooled.wrappedBuffer(data));
         try {
             byte opcode = buf.readByte();
             return switch (opcode) {
-                case OP_WAIT_FOR_SERVER -> new Inbound(buf.isReadable() ? (byte) 0 : opcode, null, List.of(), null);
-                case OP_SCOPED_PREPARE, OP_ACK -> buf.readableBytes() == 16
+                case OP_SCOPED_PREPARE -> buf.readableBytes() == 16
                     ? new Inbound(opcode, buf.readUUID(), List.of(), null) : new Inbound((byte) 0, null, List.of(), null);
-                case OP_WORLD_ACK -> {
+                case OP_WAIT_FOR_SERVER -> !buf.isReadable() ? new Inbound(opcode, null, List.of(), null)
+                    : new Inbound((byte) 0, null, List.of(), null);
+                case OP_ACK -> buf.readableBytes() == 16
+                    ? new Inbound(opcode, buf.readUUID(), List.of(), null) : new Inbound((byte) 0, null, List.of(), null);
+                case OP_WORLD_ACK, OP_COMPLETION_ACK -> {
                     UUID player = buf.readUUID();
-                    String generation = buf.readUtf();
+                    String generation = string(buf);
                     yield !generation.isBlank() && buf.readableBytes() == 0
                         ? new Inbound(opcode, player, List.of(), null, generation)
                         : new Inbound((byte) 0, null, List.of(), null);
                 }
                 case OP_DEATH_COUNTERS -> {
-                    int count = buf.readVarInt();
+                    int count = number(buf);
                     if (count < 0 || count > 10_000) {
                         yield new Inbound((byte) 0, null, List.of(), null);
                     }
                     List<DeathCounter> counters = new ArrayList<>(count);
+                    var seen = new java.util.HashSet<UUID>();
                     for (int i = 0; i < count; i++) {
-                        counters.add(new DeathCounter(buf.readUUID(), buf.readUtf(32_767), buf.readVarInt()));
+                        UUID id = buf.readUUID();
+                        if (!seen.add(id)) throw new DecoderException("Duplicate counter");
+                        counters.add(new DeathCounter(id, string(buf), number(buf)));
                     }
+                    if (buf.isReadable()) throw new DecoderException("Trailing counter bytes");
                     yield new Inbound(opcode, null, List.copyOf(counters), null);
                 }
                 case OP_RUN_TIMER -> {
@@ -194,12 +210,40 @@ public final class Protocol {
                         ? new Inbound(opcode, null, List.of(), new RunTimer(elapsedMillis, ended == 1))
                         : new Inbound((byte) 0, null, List.of(), null);
                 }
-                default -> new Inbound(opcode, null, List.of(), null);
+                default -> new Inbound((byte) 0, null, List.of(), null);
             };
         } catch (IndexOutOfBoundsException | IllegalArgumentException | DecoderException e) {
             return new Inbound((byte) 0, null, List.of(), null);
         } finally {
             buf.release();
+        }
+    }
+
+    private static int number(FriendlyByteBuf in) {
+        int n = 0;
+        for (int shift = 0; shift <= 28; shift += 7) {
+            int b = in.readUnsignedByte();
+            if (shift == 28 && b > 7) break;
+            n |= (b & 127) << shift;
+            if (b < 128) {
+                if (b == 0 && shift != 0) break;
+                return n;
+            }
+        }
+        throw new DecoderException("Invalid nonnegative VarInt");
+    }
+
+    private static String string(FriendlyByteBuf in) {
+        int size = number(in);
+        if (size > 3 * 32767 || size > in.readableBytes()) throw new DecoderException("Invalid string length");
+        try {
+            String value = java.nio.charset.StandardCharsets.UTF_8.newDecoder()
+                .decode(in.nioBuffer(in.readerIndex(), size)).toString();
+            in.skipBytes(size);
+            if (value.isBlank() || value.length() > 32767) throw new DecoderException("Invalid string");
+            return value;
+        } catch (java.nio.charset.CharacterCodingException error) {
+            throw new DecoderException(error);
         }
     }
 

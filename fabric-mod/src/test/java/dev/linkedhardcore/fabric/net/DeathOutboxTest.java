@@ -102,7 +102,7 @@ class DeathOutboxTest {
         assertTrue(outbox.current("world-a").isEmpty());
         assertEquals(List.of(new DeathOutbox.Death(player, "world-b")), outbox.pending());
         assertTrue(outbox.acknowledge(player, "world-b"));
-        assertTrue(Files.readString(file).contains("\"protocolVersion\":4"));
+        assertTrue(Files.readString(file).contains("\"protocolVersion\":5"));
         assertTrue(new DeathOutbox(file, "a").pending().isEmpty());
     }
 
@@ -130,4 +130,23 @@ class DeathOutboxTest {
             "A refused new intent must preserve every previously committed report");
     }
 
+    @Test
+    void migratedVictorySuppressesOnlyItsOwnGenerationEvenWhenAlreadyAcknowledged() {
+        for (boolean acknowledged : List.of(false, true)) {
+            Path file = directory.resolve("outbox-" + acknowledged + ".json");
+            DeathOutbox outbox = new DeathOutbox(file, "a");
+            var retired = outbox.prepare(UUID.randomUUID(), "old");
+            var competing = outbox.prepare(UUID.randomUUID(), "current");
+            var victory = new RunCompletionStore.Entry(1, "a", UUID.randomUUID(), "current", "dragon_victory", acknowledged);
+            var terminal = outbox.recover("current", victory);
+            assertTrue(terminal.victory());
+            assertEquals(victory.playerUuid(), terminal.event().playerUuid());
+            assertEquals(acknowledged, terminal.acknowledged());
+            DeathOutbox reloaded = new DeathOutbox(file, "a");
+            assertEquals(terminal, reloaded.recover("current", null));
+            assertEquals(acknowledged ? List.of(retired) : List.of(retired, competing), reloaded.pending());
+            if (!acknowledged) reloaded.acknowledge(terminal);
+            assertEquals(List.of(retired), new DeathOutbox(file, "a").pending());
+        }
+    }
 }

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Run only after the entire main build matrix has succeeded.
 set -euo pipefail
-[[ ${GITHUB_EVENT_NAME:-} == push && ${GITHUB_REF:-} == refs/heads/main ]] || {
+[[ ${1:-} == --verify-only || ${GITHUB_EVENT_NAME:-} == push && ${GITHUB_REF:-} == refs/heads/main ]] || {
   echo "Releases require a push to main" >&2
   exit 1
 }
-: "${GH_REPO:?}" "${GITHUB_SHA:?}" "${MOD_VERSION:?}"
+: "${MOD_VERSION:?}"
 [[ $MOD_VERSION =~ ^0\.1\.[0-9]+$ ]] || { echo "Invalid release version" >&2; exit 1; }
 tag="v$MOD_VERSION"
 proxy="dist/linked-hardcore-velocity-$MOD_VERSION.jar"
@@ -35,6 +35,13 @@ for target in 26.2 26.3 26.4 26.4.1; do
   assets+=("$jar")
 done
 
+jars=(dist/*.jar)
+[[ ${#jars[@]} == ${#assets[@]} ]] || { echo "Unexpected JARs in release" >&2; exit 1; }
+if [[ ${1:-} == --verify-only ]]; then exit 0; fi
+: "${GH_REPO:?}" "${GITHUB_SHA:?}"
+assets+=(dist/SHA256SUMS)
+(cd dist && sha256sum --check --strict SHA256SUMS)
+
 # Never reuse a tag from another commit. Matching refs returns [] for a new tag.
 repo="repos/$GH_REPO"
 existing=$(gh api "$repo/git/matching-refs/tags/$tag" --jq ".[] | select(.ref == \"refs/tags/$tag\") | .object.sha")
@@ -43,19 +50,25 @@ if [[ -n $existing && $existing != "$GITHUB_SHA" ]]; then
   exit 1
 fi
 
-# gh creates a draft, uploads all files and publishes it. Recover interrupted
-# uploads only on our own draft. A successful re-run leaves published files intact.
+# A rerun may resume only a draft targeting this exact commit.
 release=$(gh api --paginate "$repo/releases?per_page=100" --jq ".[] | select(.tag_name == \"$tag\") | {draft, target_commitish}")
 if [[ -n $release ]]; then
-  if [[ $(jq -r .draft <<<"$release") == true ]]; then
-    jq -e --arg sha "$GITHUB_SHA" '.target_commitish == $sha' <<<"$release" >/dev/null
-    gh release upload "$tag" "${assets[@]}" --clobber
-    gh release edit "$tag" --draft=false
-  fi
+  jq -e --arg sha "$GITHUB_SHA" '.target_commitish == $sha' <<<"$release" >/dev/null
 else
-  gh release create "$tag" "${assets[@]}" --target "$GITHUB_SHA" \
+  gh release create "$tag" --draft --target "$GITHUB_SHA" \
     --title "Linked Hardcore $tag" --generate-notes \
     --notes "Use Java 25. For Fabric, install one matching Fabric JAR per backend, the matching Fabric API and the Velocity JAR on the proxy. FabricProxy-Lite is bundled. See the [version matrix](https://github.com/$GH_REPO/blob/$GITHUB_SHA/README.md#version-matrix). For Spigot, Paper, Purpur or Folia, use the separate server JAR and follow the [server plugin instructions](https://github.com/$GH_REPO/blob/$GITHUB_SHA/server-plugin/README.md). The server plugin cannot reset worlds."
+fi
+
+if [[ -z $release || $(jq -r .draft <<<"$release") == true ]]; then
+  gh release upload "$tag" "${assets[@]}" --clobber
+  verify_dir=$(mktemp -d)
+  trap 'rm -rf "$verify_dir"' EXIT
+  gh release download "$tag" --dir "$verify_dir"
+  diff -qr dist "$verify_dir"
+  latest=false
+  if [[ $(gh api "$repo/commits/main" --jq .sha) == "$GITHUB_SHA" ]]; then latest=true; fi
+  gh release edit "$tag" --draft=false --latest="$latest"
 fi
 
 # Verify the live release, including every expected asset, before reporting success.

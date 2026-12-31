@@ -63,8 +63,10 @@ class DeathRetryIntegrationTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"false, false", "true, false", "false, true", "true, true"})
-    void senderRetriesRejectedDeathAndDelayedFramesCannotEndTheNextRun(boolean restart, boolean missingIdentity) throws Exception {
+    @CsvSource({"false,false,false", "true,false,false", "false,true,false", "true,true,false",
+                "false,false,true", "true,false,true", "false,true,true", "true,true,true"})
+    void senderRetriesRejectedEventAndDelayedFramesCannotEndTheNextRun(boolean restart, boolean missingIdentity,
+                                                                      boolean victory) throws Exception {
         var logger = LoggerFactory.getLogger("test");
         ProxyServer proxy = mock(ProxyServer.class);
         RegisteredServer alpha = mock(RegisteredServer.class);
@@ -141,7 +143,10 @@ class DeathRetryIntegrationTest {
                     }
                     return null;
                 });
-            sender.sendPlayerDied(deceased);
+            if (victory) {
+                sender.prepareRunCompletion(playerId, "dragon_victory");
+                sender.checkPendingAcks(server);
+            } else sender.sendPlayerDied(deceased);
             assertEquals(missingIdentity ? 0 : 1, rejected.get());
             assertEquals(0, counters.count(playerId));
             verify(source, never()).sendPluginMessage(any(), any(byte[].class));
@@ -155,7 +160,7 @@ class DeathRetryIntegrationTest {
             sender = new ProxyMessenger(modConfig, () -> "world-alpha", clock::get, directory.resolve("outbox.json"));
             clock.set(10_001);
             sender.checkPendingAcks(server);
-            assertEquals(1, counters.count(playerId));
+            assertEquals(victory ? 0 : 1, counters.count(playerId));
             verify(source).sendPluginMessage(any(), any(byte[].class));
             // Lose the ACK, discard the backend sender, and optionally restart the
             // proxy before redelivery. Acceptance and counters must recover together.
@@ -170,7 +175,7 @@ class DeathRetryIntegrationTest {
             }
             clock.set(20_002);
             sender.checkPendingAcks(server);
-            assertEquals(1, counters.count(playerId));
+            assertEquals(victory ? 0 : 1, counters.count(playerId));
 
             ConnectionRequestBuilder connection = mock(ConnectionRequestBuilder.class);
             when(player.createConnectionRequest(beta)).thenReturn(connection);
@@ -201,13 +206,13 @@ class DeathRetryIntegrationTest {
             String committedLifecycle = Files.readString(lifecycle);
             receiver.get().onPluginMessage(new PluginMessageEvent(source, player,
                 dev.linkedhardcore.velocity.net.Protocol.CHANNEL, lastFrame.get()));
-            assertEquals(1, counters.count(playerId));
+            assertEquals(victory ? 0 : 1, counters.count(playerId));
             assertEquals(committedLifecycle, Files.readString(lifecycle), "A stale report must not change the newer world's journal");
             assertFalse(new Gson().fromJson(Files.readString(lifecycle), com.google.gson.JsonObject.class)
                 .has("pendingTransfer"));
             var acknowledgements = org.mockito.ArgumentCaptor.forClass(byte[].class);
             verify(source, atLeast(2)).sendPluginMessage(any(), acknowledgements.capture());
-            byte[] expectedAck = dev.linkedhardcore.velocity.net.Protocol.encodeAck(playerId, "world-alpha");
+            byte[] expectedAck = dev.linkedhardcore.velocity.net.Protocol.encodeEventAck(playerId, "world-alpha", !victory);
             assertTrue(acknowledgements.getAllValues().stream().allMatch(frame -> java.util.Arrays.equals(expectedAck, frame)));
             sender.handleInbound(server, expectedAck);
             assertTrue(new DeathOutbox(directory.resolve("outbox.json"), "alpha").pending().isEmpty());
@@ -272,8 +277,66 @@ class DeathRetryIntegrationTest {
         Files.writeString(dir.resolve("world-generation.json"), gson.toJson(Map.of(
             "schemaVersion", 2, "serverId", id, "generationId", generation, "used", used)));
         Files.writeString(dir.resolve("status.json"), gson.toJson(Map.of(
-            "schemaVersion", 2, "serverId", id, "generationId", generation, "worldUsed", used,
+            "schemaVersion", 2, "serverId", id, "generationId", generation, "worldUsed", used, "protocolVersion", Protocol.PROTOCOL_VERSION,
             "state", used ? "live" : "ready", "playerCount", used ? 1 : 0,
             "bootId", "boot-" + id, "updatedAt", Instant.now().toString())));
+    }
+
+    @ParameterizedTest @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void twoSourceRecoveryUsesTheActualFabricAcknowledgements(boolean missingSecond) throws Exception {
+        var logger = LoggerFactory.getLogger("test");
+        var proxy = mock(ProxyServer.class);
+        var carrier = mock(Player.class);
+        var occupancy = new AtomicReference<List<Player>>(List.of(carrier));
+        var worlds = new LinkedHashMap<String, dev.linkedhardcore.fabric.status.StatusFileWriter>();
+        var backends = new LinkedHashMap<String, PluginConfig.BackendServer>();
+        var statuses = new LinkedHashMap<String, ServerStatus>();
+        var source = mock(ServerConnection.class);
+        for (String id : List.of("a", "b", "c")) {
+            boolean used = !id.equals("c");
+            Path dir = directory.resolve(id);
+            publishWorld(dir, id, "world-" + id, used);
+            var writer = new dev.linkedhardcore.fabric.status.StatusFileWriter(id, dir);
+            writer.write(() -> used ? 1 : 0);
+            worlds.put(id, writer);
+            if (used && !(missingSecond && id.equals("b"))) {
+                Files.writeString(dir.resolve("modifier.json"), new Gson().toJson(Map.of(
+                    "protocolVersion", 5, "state", "ACTIVE", "runId", "run-" + id, "generationId", "world-" + id, "modifier", "none")));
+            }
+            var info = new ServerInfo(id, new java.net.InetSocketAddress("localhost", 25000 + id.charAt(0)));
+            var server = mock(RegisteredServer.class);
+            when(server.getServerInfo()).thenReturn(info);
+            when(proxy.getServer(id)).thenReturn(Optional.of(server));
+            when(server.getPlayersConnected()).thenAnswer(ignored -> used ? occupancy.get() : List.of());
+            if (id.equals("a")) when(source.getServerInfo()).thenReturn(info);
+            backends.put(id, new PluginConfig.BackendServer(id, id, dir.resolve("status.json").toString()));
+            statuses.put(id, new ServerStatus(id, used ? ServerState.LIVE : ServerState.READY));
+        }
+        var config = new PluginConfig(backends, 1, 60);
+        var resets = new dev.linkedhardcore.velocity.reset.FileResetSignaller(config, logger);
+        Path journal = directory.resolve("current-world.json");
+        var first = new TransferHandler(proxy, config, statuses, resets, logger,
+            new DeathCounterState(), ignored -> {}, () -> {}, () -> {}, journal);
+        first.onPlayerDied(source, UUID.randomUUID(), "world-a");
+        occupancy.set(List.of());
+        var recovered = new TransferHandler(proxy, config, statuses, resets, logger,
+            new DeathCounterState(), ignored -> {}, () -> {}, () -> {}, journal);
+        recovered.pollBackends();
+        for (int step = 0; step < 2; step++) {
+            for (String id : List.of("a", "b")) worlds.get(id).write(() -> 0);
+            recovered.pollBackends();
+        }
+        for (String id : List.of("a", "b")) {
+            var dir = directory.resolve(id);
+            worlds.get(id).write(() -> 0);
+            var status = com.google.gson.JsonParser.parseString(Files.readString(dir.resolve("status.json"))).getAsJsonObject();
+            if (missingSecond && id.equals("b")) {
+                assertFalse(Files.exists(dir.resolve("reset.request.json")));
+                assertFalse(status.has("retiredRunId"));
+            } else {
+                assertEquals("run-" + id, status.get("retiredRunId").getAsString());
+                assertNotNull(status.get("resettingRequestId"));
+            }
+        }
     }
 }

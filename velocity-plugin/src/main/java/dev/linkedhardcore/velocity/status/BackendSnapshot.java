@@ -15,7 +15,8 @@ import java.util.Objects;
 public record BackendSnapshot(int schemaVersion, String serverId, String state, Integer playerCount,
                               String updatedAt, String bootId, String generationId,
                               String completedResetId, Boolean worldUsed, String retiredRunId,
-                              Boolean resetSupported, String worldRunId) {
+                              Boolean resetSupported, String worldRunId, java.util.Set<String> installedModifiers,
+                              int protocolVersion) {
     private static final Gson GSON = new Gson();
 
     public static BackendSnapshot read(PluginConfig.BackendServer backend, int staleSeconds) {
@@ -37,6 +38,15 @@ public record BackendSnapshot(int schemaVersion, String serverId, String state, 
             Path path = Path.of(backend.statusFile());
             JsonObject status = CheckpointJson.object(path);
             JsonObject durable = CheckpointJson.object(path.resolveSibling("world-generation.json"));
+            if (!status.getAsJsonPrimitive("protocolVersion").isNumber()
+                || !Integer.toString(dev.linkedhardcore.velocity.net.Protocol.PROTOCOL_VERSION)
+                    .equals(status.get("protocolVersion").getAsString())) return null;
+            if (status.has("installedModifiers")) {
+                for (var id : status.getAsJsonArray("installedModifiers")) {
+                    if (!id.getAsJsonPrimitive().isString()
+                        || !java.util.Set.of("manhunt", "deathswap", "sharedvitals").contains(id.getAsString())) return null;
+                }
+            }
             // Gson otherwise silently converts arbitrary Boolean strings into false.
             if (!status.getAsJsonPrimitive("worldUsed").isBoolean() || !durable.getAsJsonPrimitive("used").isBoolean()
                 || !status.getAsJsonPrimitive("playerCount").isNumber()
@@ -59,7 +69,10 @@ public record BackendSnapshot(int schemaVersion, String serverId, String state, 
             WorldGeneration world = GSON.fromJson(durable, WorldGeneration.class);
             if (snapshot.schemaVersion != 2 || world.schemaVersion != 2
                 || !backend.serverId().equals(snapshot.serverId) || !backend.serverId().equals(world.serverId)
-                || snapshot.playerCount < 0 || snapshot.bootId.isBlank() || snapshot.generationId.isBlank()
+                || snapshot.playerCount < 0 || (snapshot.playerCount > 0 && !snapshot.worldUsed)
+                || ("ready".equals(snapshot.state) && snapshot.worldUsed)
+                || ("live".equals(snapshot.state) && !snapshot.worldUsed)
+                || snapshot.bootId.isBlank() || snapshot.generationId.isBlank()
                 || !snapshot.generationId.equals(world.generationId)
                 || !Objects.equals(snapshot.completedResetId, world.completedResetId)
                 || (world.completedResetId != null && !world.generationId.equals(world.completedResetId))

@@ -20,26 +20,31 @@ validation (see [verification status](#verification-status)).
   countdown, respawn-on-arrival, status file reporting. Installed identically on
   both servers.
 - The optional [server plugin](server-plugin/README.md) runs on Spigot, Paper,
-  Purpur or Folia for 26.2 and 26.3. It supports standalone runs and the v4
+  Purpur or Folia for 26.2 and 26.3. It supports standalone runs and the v5
   Velocity companion. It parks retired worlds permanently. Never attach a reset
   executor to that backend.
 
+Use `/lh status <page>` for the full ranking in pages of 20. The backend receives
+up to 128 rows, reserving space for up to 112 connected players with totals.
+The Fabric sidebar uses UUIDs for identity, leaves other objectives alone and
+can be disabled by setting `"sidebar": false` in the backend config.
+
 The in-game death-counter sidebar also shows **Run: HH:MM:SS** for the shared
 current run. It starts when the first player joins a configured backend, pauses
-while everyone is offline, and resumes on reconnect. An accepted death freezes
+while everyone is offline, and resumes on reconnect. An accepted death or victory freezes
 the final time as **Run ended** throughout the wait and transfer countdown. The
 timer resets only after the group successfully transfers into the next world;
 a failed transfer leaves the final time frozen.
 
 The proxy saves the timer in `plugins/linkedhardcore/run-timer.json`, outside the
 resettable worlds. Ordinary server/proxy restarts preserve the elapsed time and
-exclude downtime; active play is checkpointed every second. Backend death reports
+exclude downtime; active play is checkpointed every second. Backend death and dragon victory reports
 are saved in `config/linkedhardcore/death-outbox.json`
 before send and recover after a JVM restart, waiting for a connected carrier when
-necessary. Matching world-scoped ACKs clear them; retries do not recount an accepted
-death. Upgrade the proxy and every backend together; unscoped legacy reports are
+necessary. Matching ACKs stop retries and retain the run end marker. Replays do
+not recount an accepted death. Upgrade the proxy and every backend together; unscoped legacy reports are
 refused. See the [durability and upgrade contract](docs/PROTOCOL.md#failure-model-and-upgrade).
-Pending death transfers are checkpointed with their world identities and recover after a proxy restart.
+Pending transfers are checkpointed with their world identities and recover after a proxy restart.
 If everyone leaves **before** connection requests start, an offline handoff can
 commit a fresh world. After requests start, missing participants must reconnect
 to the reserved destination. Logout cannot resolve a failed transfer. Install the updated
@@ -49,6 +54,45 @@ installed, timing begins at the first join; earlier play time cannot be recovere
 See `docs/LIFECYCLE_RECOVERY.md` for transfer recovery and container-state migration,
 `docs/ARCHITECTURE.md` for the full picture, `docs/PROTOCOL.md` for the wire
 protocol, and `docs/RESET_CONTRACT.md` for the reset-agent contract.
+
+## Installing and selecting modifiers
+
+Install selector-aware builds of the desired modifiers in each Fabric backend's
+persistent `mods/` directory, including standbys. Compose uses
+`/lh/server-<id>/mods/`. Manhunt, Shared Vitals and Death Swap can be installed
+together. Match the Minecraft and Fabric API versions on every backend.
+Keep Linked Hardcore in charge of routing and resets. Disable the modifiers'
+own network modes, proxies and reset services. On Minecraft 26.3, Shared Vitals
+requires Loader **0.19.5 or newer**, including when installing all three mods.
+
+Before upgrading, finish pending transfers and resets, stop the stack and back
+up worlds, backend configuration and proxy state. Update the proxy, all backend
+JARs and the executor together. Start with an unused destination available.
+
+Run these commands from the Velocity console (omit the slash) or as a player
+granted the **Velocity** permission `linkedhardcore.modifier`. Backend operator
+status alone does not grant that permission.
+
+| Command | Effect |
+| --- | --- |
+| `/linkedhardcore modifier status` | Show the current selection and the choice for fresh runs. |
+| `/linkedhardcore modifier manhunt` | Hunters respawn. Runner death counts once. Dragon victory ends the run without a death. |
+| `/linkedhardcore modifier sharedvitals` | Share health and hunger. The first real death ends the run. |
+| `/linkedhardcore modifier deathswap` | Run timed swaps with Linked Hardcore handling the first death and world reset. |
+| `/linkedhardcore modifier none` | Play ordinary Linked Hardcore. |
+
+Manhunt owns runner detection. Its companion must call `preparePlayerDeath`
+for the runner and handle hunter respawns. The generic death hook defers while
+Manhunt is active. An absent mod blocks that selection. A legacy build without
+the companion hook cannot report runner deaths and must be upgraded.
+
+Before the first login, select the mode for the first fresh world. With multiple
+modifiers installed the default is **none**. A sole installed modifier is selected
+automatically. Once routing starts, changes apply at the next fresh handoff.
+The choice repeats across rotations until changed. Reconnecting or restarting
+keeps the existing run's selection. The proxy skips standbys missing the selected
+modifier. Check `/linkedhardcore status` and verify two consecutive handoffs on
+a disposable stack before using player worlds.
 
 ## Version matrix
 
@@ -87,6 +131,8 @@ shown in the [version matrix](#version-matrix).
 Release tags use `v0.1.<workflow run number>`. A retry keeps the same version
 and commit. Validation runs can leave gaps in the numbering. The release job
 checks the published tag and the SHA-256 digest of each downloadable JAR.
+Each release includes four Fabric JARs, Velocity, the optional server plugin
+and a SHA256SUMS file.
 Local builds and Docker retain the default project version `0.1.0`.
 
 ### Verification status
@@ -149,6 +195,22 @@ The packaging script stages installable JARs under
 
 ### 1. Install the mod (server A AND server B)
 
+Before the first launch, create the backend directories **from the repository root**
+with Bash and jq. Use paths that do not exist yet.
+
+```sh
+bash scripts/provision_backend.sh fresh /srv/server-a a
+bash scripts/provision_backend.sh fresh /srv/server-b b
+```
+
+For a stopped existing world missing metadata or bound to the old placeholder,
+back up the full installation and run
+`bash scripts/provision_backend.sh used /srv/server-a a` with the correct path and ID.
+This preserves a used generation and never marks it fresh. Resolve outstanding
+transfers and mismatched journals before migration. Keep the desired countdown
+in `TRANSFER_COUNTDOWN_SECONDS` (default 5) or edit the generated config before launch.
+An existing installation needs a separately provisioned fresh standby.
+
 For **each** backend server, in its own directory:
 
 1. Set up a Fabric server with Java 25 and the Loader from the [version matrix](#version-matrix).
@@ -160,7 +222,7 @@ For **each** backend server, in its own directory:
    backend's distinct ID. Use `"b"` on the second server.
 
    ```json
-   {"serverId":"a","ackTimeoutSeconds":10,"transferCountdownSeconds":5}
+   {"serverId":"a","ackTimeoutSeconds":10,"transferCountdownSeconds":5,"sidebar":true}
    ```
 
    A missing file generates a template and stops initialization. Replace
@@ -197,14 +259,15 @@ For **each** backend server, in its own directory:
    ```json
    {
      "backendServers": {
-       "a": { "serverId": "a", "statusFile": "<abs-path>/server-a/config/linkedhardcore/status.json" },
-       "b": { "serverId": "b", "statusFile": "<abs-path>/server-b/config/linkedhardcore/status.json" }
+       "a": { "serverId": "a", "statusFile": "/srv/server-a/config/linkedhardcore/status.json" },
+       "b": { "serverId": "b", "statusFile": "/srv/server-b/config/linkedhardcore/status.json" }
      },
      "statusPollSeconds": 1,
      "statusStaleSeconds": 5
    }
    ```
    > Add one entry per backend under `backendServers` (any number of servers).
+   > Give each backend a distinct ID and absolute status path in its own directory.
    > The `statusFile` path tells the plugin where each server's status file lives,
    > so it can poll for `ready` and write `reset.request.json` next to it. Adjust
    > for your directory layout. `statusPollSeconds` controls how often the proxy
@@ -240,7 +303,7 @@ Recommended ports (all on `127.0.0.1`):
 2. **Proxy:** download Velocity 4.4.1 build 1, put it in `dev-proxy/velocity.jar`, drop
    `velocity-plugin-0.1.0.jar` into `dev-proxy/plugins/`, and create
    `dev-proxy/plugins/linkedhardcore/config.json` with
-   `statusFile` paths pointing at `dev-a/...` and `dev-b/...`. Run once to
+   absolute `statusFile` paths pointing at `dev-a/...` and `dev-b/...`. Run once to
    generate `velocity.toml`, then set ports 25566/25567, `modern` forwarding, and
    a secret.
 3. **Servers:** for this default 26.2 example, install a Fabric server in `dev-a/` and another in

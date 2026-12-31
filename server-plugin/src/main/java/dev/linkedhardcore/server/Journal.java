@@ -11,6 +11,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Instant;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -53,17 +54,57 @@ final class Journal {
         }
     }
 
+    private record Restoration(UUID player, GameMode mode) {}
+    private final Map<UUID, GameMode> restorations = new HashMap<>();
+
+    GameMode restoration(UUID player) { return restorations.get(player); }
+    int restorationCount() { return restorations.size(); }
+
+    // A single fixed-size record per offline or spectating player. Migrate the old
+    // map only after all its records exist, so an interrupted upgrade is repeatable.
+    private void loadRestorations() throws IOException {
+        Path folder = Files.createDirectories(directory.resolve("restore"));
+        try (var paths = Files.list(folder)) {
+            for (Path path : paths.filter(p -> p.toString().endsWith(".json")).toList()) {
+                var record = read("restore/" + path.getFileName(), Restoration.class);
+                if (record.player == null || record.mode == null || record.mode == GameMode.SPECTATOR
+                        || !path.getFileName().toString().equals(record.player + ".json"))
+                    throw new IOException("Invalid restoration " + path);
+                restorations.put(record.player, record.mode);
+            }
+        }
+        if (!current.restore.isEmpty()) {
+            for (var entry : current.restore.entrySet()) {
+                GameMode prior = restoration(entry.getKey());
+                if (prior != null && prior != entry.getValue()) throw new IOException("Conflicting restoration");
+                remember(entry.getKey(), entry.getValue());
+            }
+            save(current.withModes(Map.of()));
+        }
+    }
+
+    void remember(UUID id, GameMode mode) throws IOException {
+        String name = "restore/" + id + ".json";
+        if (mode == null) {
+            Files.delete(directory.resolve(name));
+            restorations.remove(id);
+        } else {
+            write(name, new Restoration(id, mode));
+            restorations.put(id, mode);
+        }
+    }
+
     private record World(int schemaVersion, String serverId, String generationId, Boolean used,
                          String completedResetId) {}
     enum State { ACTIVE, HOLD, ENDED, RETIRED }
-    record Assignment(String generationId, String runId, String modifier, State state, UUID transferToken) {
+    record Assignment(String generationId, String runId, String modifier, State state, UUID transferToken, int protocolVersion) {
         boolean authorizes(UUID token) {
             return state == State.ENDED && java.util.Objects.equals(transferToken, token);
         }
     }
     private record Status(int schemaVersion, String serverId, String generationId, String bootId,
                           String updatedAt, String state, int playerCount, boolean worldUsed,
-                          Set<String> installedModifiers, boolean resetSupported) {}
+                          Set<String> installedModifiers, boolean resetSupported, int protocolVersion) {}
 
     private final Path directory;
     private final String boot = UUID.randomUUID().toString();
@@ -103,6 +144,7 @@ final class Journal {
             // Never infer a used world's missing run ID from a possibly newer assignment.
             if (backend() && world.used) refresh();
         }
+        if (!backend()) loadRestorations();
     }
 
     boolean backend() { return !serverId.isEmpty(); }
@@ -139,7 +181,7 @@ final class Journal {
 
     private Assignment applyAssignment() throws IOException {
         Assignment assignment = read("modifier.json", Assignment.class);
-        if (!world.generationId.equals(assignment.generationId) || !"none".equals(assignment.modifier)
+        if (assignment.protocolVersion != Wire.VERSION || !world.generationId.equals(assignment.generationId) || !"none".equals(assignment.modifier)
                 || assignment.runId == null || assignment.runId.isBlank() || assignment.state == null
                 || (current.runId != null && !current.runId.equals(assignment.runId))
                 || (assignment.transferToken != null && assignment.state != State.ENDED)) {
@@ -167,7 +209,7 @@ final class Journal {
         Assignment assignment = refresh();
         if (players > 0 && !world.used) throw new IOException("Occupied unused backend");
         write("status.json", new Status(2, serverId, world.generationId, boot, Instant.now().toString(),
-                world.used ? "live" : "ready", players, world.used, Set.of(), false));
+                world.used ? "live" : "ready", players, world.used, Set.of(), false, Wire.VERSION));
         return assignment;
     }
 
@@ -180,7 +222,7 @@ final class Journal {
     private void write(String name, Object data) throws IOException {
         byte[] bytes = JSON.toJson(data).getBytes(java.nio.charset.StandardCharsets.UTF_8);
         if (bytes.length > LIMIT) throw new IOException("Oversize " + name);
-        Path tmp = Files.createTempFile(directory, name, ".tmp");
+        Path tmp = Files.createTempFile(directory, directory.resolve(name).getFileName().toString(), ".tmp");
         try {
             Files.write(tmp, bytes);
             Files.move(tmp, directory.resolve(name), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);

@@ -38,6 +38,7 @@ final class Game {
     private final int countdownTicks;
     private final Map<UUID, Session> online = new HashMap<>();
     private final Set<UUID> restored = new HashSet<>();
+    private long revision;
     private long tick;
     private long nextDeath;
     private long nextReady;
@@ -123,6 +124,7 @@ final class Game {
     private void commit(Journal.Run run) {
         try {
             journal.save(run);
+            revision++;
             changed = true;
         } catch (IOException error) {
             lock(error);
@@ -213,7 +215,7 @@ final class Game {
         try {
             var previous = journal.run();
             var assignment = journal.refresh();
-            if (previous != journal.run()) changed = true;
+            if (previous != journal.run()) { revision++; changed = true; }
             observe(assignment);
             return assignment;
         } catch (IOException error) {
@@ -231,7 +233,9 @@ final class Game {
             tick++;
             if (!locked && journal.backend() && tick % 20 == 1) {
                 try {
+                    var previous = journal.run();
                     observe(journal.heartbeat(online.size()));
+                    if (previous != journal.run()) revision++;
                 } catch (IOException error) {
                     lock(error);
                 }
@@ -243,7 +247,10 @@ final class Game {
         }
         if (capture != null) captureModes(capture, sessions);
         for (var session : sessions) {
-            if (!session.queued.compareAndSet(false, true)) continue;
+            if (!session.queued.compareAndSet(false, true)) {
+                synchronized (this) { changed = true; }
+                continue;
+            }
             platform.dispatch(session.player, () -> {
                 try {
                     if (!current(session) || !platform.owns(session.player) || !session.player.isOnline()) return;
@@ -258,18 +265,18 @@ final class Game {
         flushRestored();
     }
 
-    // On a shared tick thread, persist the group's modes in one replacement before
+    // On a shared tick thread, persist all group members' modes before
     // changing anyone. Region-owned players and late joins still save on their owner.
     private void captureModes(Journal.Run run, List<Session> sessions) {
         Map<UUID, GameMode> modes = null;
         try {
             for (var session : sessions) {
                 var player = session.player;
-                if (run.restore().containsKey(session.id) || !platform.owns(player)
+                if (!platform.owns(player)
                         || !player.isOnline() || !player.isValid() || player.isDead()) continue;
                 GameMode mode = player.getGameMode();
                 if (mode == GameMode.SPECTATOR) continue;
-                if (modes == null) modes = new HashMap<>(run.restore());
+                if (modes == null) modes = new HashMap<>();
                 modes.put(session.id, mode);
             }
         } catch (RuntimeException error) {
@@ -278,7 +285,10 @@ final class Game {
         }
         synchronized (this) {
             if (modes != null && !locked && journal.run() == run && sessions.stream().allMatch(this::current)) {
-                commit(run.withModes(modes));
+                for (var entry : modes.entrySet()) {
+                    if (journal.restoration(entry.getKey()) == null) remember(entry.getKey(), entry.getValue());
+                    if (locked) return;
+                }
             }
         }
     }
@@ -287,15 +297,38 @@ final class Game {
     // commits merely retries the exact mode. Flush before a new death or shutdown.
     private synchronized void flushRestored() {
         if (restored.isEmpty() || locked) return;
-        var modes = new HashMap<>(journal.run().restore());
-        modes.keySet().removeAll(restored);
-        commit(journal.run().withModes(modes));
+        for (UUID player : restored) {
+            remember(player, null);
+            if (locked) return;
+        }
         restored.clear();
     }
 
     private synchronized boolean current(Session s) { return online.get(s.id) == s && !closed; }
 
+    private void remember(UUID id, GameMode mode) {
+        try {
+            journal.remember(id, mode);
+        } catch (IOException error) {
+            lock(error);
+        }
+    }
+
     private void reconcile(Session session, boolean allowMessages) {
+        // Commands may commit on another region while Bukkit applies the mode.
+        // Re-read the decision on this owner before releasing its queue slot.
+        while (current(session)) {
+            long before;
+            synchronized (this) { before = revision; }
+            applyDecision(session, allowMessages);
+            synchronized (this) {
+                if (before == revision || locked || !current(session)) return;
+            }
+            if (!platform.owns(session.player) || !session.player.isOnline()) return;
+        }
+    }
+
+    private void applyDecision(Session session, boolean allowMessages) {
         Player player = session.player;
         if (locked()) {
             player.kickPlayer(LOCKED);
@@ -314,18 +347,18 @@ final class Game {
         GameMode restore;
         boolean spectate;
         String message;
+        long decision;
         synchronized (this) {
             if (!current(session) || locked) return;
             var run = journal.run();
-            restore = restored.contains(session.id) ? null : run.restore().get(session.id);
+            decision = revision;
+            restore = restored.contains(session.id) ? null : journal.restoration(session.id);
             spectate = run.protectedMode();
             if (spectate && journal.backend()) session.held = true;
             // Releasing a held player invalidates their confirmation for any future transfer.
             if (!spectate) session.spectator = false;
             if (spectate && !journal.backend() && restore == null && mode != GameMode.SPECTATOR) {
-                var modes = new HashMap<>(run.restore());
-                modes.put(session.id, mode);
-                commit(run.withModes(modes));
+                remember(session.id, mode);
                 if (locked) return;
             }
             message = spectate ? phaseMessage() : "";
@@ -335,6 +368,7 @@ final class Game {
             if (mode != GameMode.SPECTATOR) player.setGameMode(GameMode.SPECTATOR);
             boolean confirmed = player.getGameMode() == GameMode.SPECTATOR;
             synchronized (this) {
+                if (!current(session) || revision != decision) return;
                 session.spectator = confirmed;
             }
             if (carrier) sendIfDue(session);
@@ -347,7 +381,7 @@ final class Game {
             if (player.getGameMode() != restore) return;
             player.saveData();
             synchronized (this) {
-                if (current(session) && !ended() && journal.run().restore().get(session.id) == restore) {
+                if (current(session) && decision == revision && !ended() && journal.restoration(session.id) == restore) {
                     restored.add(session.id);
                     changed = true;
                 }
@@ -357,7 +391,7 @@ final class Game {
             if (player.getGameMode() != GameMode.SURVIVAL) return;
         }
         synchronized (this) {
-            if (!current(session)) return;
+            if (!current(session) || revision != decision) return;
             if (!spectate && !ended()) session.held = false;
             session.releaseSpectator = spectate;
         }

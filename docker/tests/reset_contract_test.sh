@@ -38,10 +38,10 @@ jq -n --arg old "$first" '{schemaVersion:2, serverId:"a", requestId:"next-genera
     requestedAt:"2000-01-01T00:00:00.123456789Z", previousGenerationId:$old,
     previousBootId:"old-boot", previousRunId:"old-run"}' > "$valid/reset.request.json"
 cp "$valid/reset.request.json" "$valid/reset.pending.json"
-jq -n --arg old "$first" '{generationId:$old, runId:"old-run", modifier:"none", state:"RETIRED"}' > "$valid/modifier.json"
+jq -n --arg old "$first" '{protocolVersion:5, generationId:$old, runId:"old-run", modifier:"none", state:"RETIRED"}' > "$valid/modifier.json"
 fresh_proof() {
     cp "$valid"/*.json "$dir/"
-    jq -n --arg old "$first" '{schemaVersion:2, serverId:"a", state:"resetting",
+    jq -n --arg old "$first" '{schemaVersion:2, serverId:"a", protocolVersion:5, installedModifiers:[], state:"resetting",
         playerCount:0, updatedAt:(now | todateiso8601), generationId:$old, bootId:"old-boot",
         worldUsed:true, retiredRunId:"old-run", resettingRequestId:"next-generation"}' > "$dir/status.json"
 }
@@ -96,6 +96,10 @@ world-generation .completedResetId="unrelated"
 modifier .generationId="another-world"
 modifier .runId="another-run"
 modifier del(.runId)
+modifier .protocolVersion=4
+status .protocolVersion=4
+status del(.protocolVersion)
+modifier .modifier="manhunt"
 modifier .state="ENDED"
 modifier .modifier="unknown"
 modifier .transferToken="unexpected"
@@ -121,6 +125,14 @@ status .updatedAt="2000-02-31T12:00:00Z"
 status .updatedAt="1999-01-01T00:00:00Z"
 status .updatedAt="2999-01-01T00:00:00Z"
 CASES
+
+fresh_proof
+edit_record status '.installedModifiers=["sharedvitals","deathswap","manhunt"]'
+edit_record modifier '.modifier="manhunt"'
+reset_is_safe "$data" || fail "matching modifier list"
+sed '1s/^{/{"installedModifiers":["deathswap"],/' "$dir/status.json" > "$dir/test.tmp"
+mv "$dir/test.tmp" "$dir/status.json"
+reject_reset "duplicate modifier list"
 
 for file in reset.pending reset.request modifier status world-generation; do
     fresh_proof
@@ -275,4 +287,36 @@ printf 'keep this world\n' > "$data/world/sentinel"
 initialize_world_identity "$data"
 jq -e '.used == true' "$data/config/linkedhardcore/world-generation.json" >/dev/null
 [ -f "$data/world/sentinel" ]
+dir="$data/config/linkedhardcore"
+for invalid in five -1 1.5 2147483648 ""; do
+    if TRANSFER_COUNTDOWN_SECONDS="$invalid" ensure_mod_config "$fixture/fresh"; then exit 1; fi
+    [ ! -e "$fixture/fresh/config/linkedhardcore/config.json" ]
+    ensure_mod_config "$data"
+    cp "$dir/config.json" "$fixture/old-config"
+    if TRANSFER_COUNTDOWN_SECONDS="$invalid" ensure_mod_config "$data"; then exit 1; fi
+    cmp "$dir/config.json" "$fixture/old-config"
+done
+printf '{broken' > "$dir/config.json"
+if ensure_mod_config "$data"; then exit 1; fi
+[ "$(cat "$dir/config.json")" = '{broken' ]
+for id in a b; do
+    bash "$repo/scripts/provision_backend.sh" fresh "$fixture/$id" "$id"
+    backend="$fixture/$id/config/linkedhardcore"
+    jq -e --arg id "$id" '.serverId==$id and .used==false' "$backend/world-generation.json"
+    cp "$backend/world-generation.json" "$fixture/first"
+    SERVER_ID="$id" initialize_world_identity "$fixture/$id"
+    cmp "$fixture/first" "$backend/world-generation.json"
+    if bash "$repo/scripts/provision_backend.sh" fresh "$fixture/$id" "$id"; then exit 1; fi
+done
+if SERVER_ID=change-me initialize_world_identity "$fixture/invalid"; then exit 1; fi
+[ ! -e "$fixture/invalid/config/linkedhardcore/world-generation.json" ]
+mkdir -p "$fixture/existing/world"
+bash "$repo/scripts/provision_backend.sh" used "$fixture/existing" a
+existing="$fixture/existing/config/linkedhardcore/world-generation.json"
+jq -e '.used==true' "$existing"
+generation=$(jq -r '.generationId' "$existing")
+jq '.serverId="change-me"' "$existing" > "$fixture/placeholder"
+mv "$fixture/placeholder" "$existing"
+bash "$repo/scripts/provision_backend.sh" used "$fixture/existing" a
+jq -e --arg generation "$generation" '.used==true and .serverId=="a" and .generationId==$generation' "$existing"
 printf 'Reset executor fixture tests passed.\n'

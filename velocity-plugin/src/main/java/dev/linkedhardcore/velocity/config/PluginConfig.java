@@ -24,8 +24,8 @@ import java.util.Optional;
  * <pre>{@code
  * {
  *   "backendServers": {
- *     "a": { "serverId": "a", "statusFile": "run/server-a/config/linkedhardcore/status.json" },
- *     "b": { "serverId": "b", "statusFile": "run/server-b/config/linkedhardcore/status.json" }
+ *     "a": { "serverId": "a", "statusFile": "/run/server-a/config/linkedhardcore/status.json" },
+ *     "b": { "serverId": "b", "statusFile": "/run/server-b/config/linkedhardcore/status.json" }
  *   },
  *   "statusPollSeconds": 1,
  *   "statusStaleSeconds": 5
@@ -97,6 +97,7 @@ public final class PluginConfig {
             if (raw.backendServers == null || raw.backendServers.isEmpty()) {
                 throw new IOException("Proxy config must define at least one backend server: " + configFile);
             }
+            var directories = new java.util.HashSet<Path>();
             for (Map.Entry<String, JsonBackend> entry : raw.backendServers.entrySet()) {
                 String name = entry.getKey();
                 JsonBackend backend = entry.getValue();
@@ -104,7 +105,18 @@ public final class PluginConfig {
                     || backend.statusFile == null || backend.statusFile.isBlank()) {
                     throw new IOException("Every backend requires a non-blank name, serverId, and statusFile: " + configFile);
                 }
-                servers.put(name, new BackendServer(name, backend.serverId, backend.statusFile));
+                Path path;
+                try {
+                    path = Path.of(backend.statusFile).normalize();
+                } catch (java.nio.file.InvalidPathException e) {
+                    throw new IOException("Invalid statusFile for " + name, e);
+                }
+                Path directory = path.getParent();
+                if (directory != null && Files.exists(directory)) directory = directory.toRealPath();
+                if (!path.isAbsolute() || directory == null || !directories.add(directory)) {
+                    throw new IOException("Backend " + name + " requires an absolute statusFile in its own directory");
+                }
+                servers.put(name, new BackendServer(name, backend.serverId, path.toString()));
             }
             if (servers.values().stream().map(BackendServer::serverId).collect(java.util.stream.Collectors.toSet()).size()
                 != servers.size()) {

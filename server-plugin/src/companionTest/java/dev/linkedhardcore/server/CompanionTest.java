@@ -36,7 +36,7 @@ class CompanionTest {
     private PluginConfig.BackendServer backend;
 
     @BeforeEach void setup() throws IOException {
-        assertEquals(4, Protocol.PROTOCOL_VERSION);
+        assertEquals(Wire.VERSION, Protocol.PROTOCOL_VERSION);
         assertEquals(Protocol.CHANNEL_NAME, Wire.CHANNEL);
         when(plugin.getLogger()).thenReturn(mock(Logger.class));
         Files.writeString(dir.resolve("world-generation.json"), """
@@ -49,7 +49,7 @@ class CompanionTest {
 
     private void assign(String state, UUID token) throws IOException {
         Files.writeString(dir.resolve("modifier.json"), """
-            {"generationId":"%s","runId":"one","modifier":"none","state":"%s"%s}
+            {"protocolVersion":5,"generationId":"%s","runId":"one","modifier":"none","state":"%s"%s}
             """.formatted(GENERATION, state, token == null ? "" : ",\"transferToken\":\"" + token + "\""));
     }
 
@@ -306,5 +306,14 @@ class CompanionTest {
         game.receive(p, Protocol.encodeAck(victim, GENERATION));
         ticks(20);
         assertEquals(Journal.Phase.RETIRED, journal.run().phase());
+    }
+
+    @Test void sharedV4Corpus() throws Exception {
+        for (String line : java.nio.file.Files.readAllLines(java.nio.file.Path.of("../docs/v4-frames.txt"))) {
+            String[] fields = line.split(" ");
+            if (!fields[0].equals("backend")) continue;
+            byte[] frame = java.util.HexFormat.of().parseHex(fields[2]);
+            assertEquals(Boolean.parseBoolean(fields[1]), Wire.decode(frame) != null, line);
+        }
     }
 }

@@ -152,7 +152,7 @@ def main():
             world["used"] = True  # Isolated fixture models prior play; the JVM is stopped.
             publish(metadata / "world-generation.json", world)
             run_id = str(uuid.uuid4())
-            assignment = {"generationId": initial["generationId"], "runId": run_id,
+            assignment = {"protocolVersion": 5, "generationId": initial["generationId"], "runId": run_id,
                           "modifier": "none", "state": "ACTIVE"}
             publish(metadata / "modifier.json", assignment)
             # Model a committed report with no connected plugin-message carrier.
@@ -167,6 +167,10 @@ def main():
             assert resumed["generationId"] == initial["generationId"]
             assert resumed["bootId"] != initial["bootId"]
             assert read_json(metadata / "world-generation.json")["runId"] == run_id
+            migrated = read_json(outbox_file)
+            assert migrated["deaths"] == json.loads(committed_death)["deaths"]
+            assert migrated["terminal"] == {"event": migrated["deaths"][0], "victory": False, "acknowledged": False}
+            committed_death = outbox_file.read_text()  # The v3 upgrade happens only once.
             before = resumed["updatedAt"]
             time.sleep(args.idle_seconds)
             after = backend.wait_status("live")

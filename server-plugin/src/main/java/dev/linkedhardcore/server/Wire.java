@@ -10,6 +10,7 @@ import java.util.UUID;
 
 /** Protocol v4. Unscoped commands and ACKs are deliberately unsupported. */
 final class Wire {
+    static final int VERSION = 5;
     static final String CHANNEL = "linkedhardcore:main";
 
     sealed interface Message {}

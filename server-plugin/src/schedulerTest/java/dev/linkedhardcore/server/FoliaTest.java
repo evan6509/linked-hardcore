@@ -126,7 +126,7 @@ class FoliaTest {
         b.tick();
         assertEquals(GameMode.SURVIVAL, a.mode);
         global.tick(); // Commit the completed entity-thread restorations together.
-        assertTrue(journal.run().restore().isEmpty());
+        assertEquals(0, journal.restorationCount());
     }
 
     @Test void retirementBeforeAndAfterSubmissionDoesNotEvictReplacement() throws Exception {

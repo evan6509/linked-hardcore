@@ -7,7 +7,8 @@ resettable world directories.
 
 | File | Owner | Purpose |
 |------|-------|---------|
-| `death-outbox.json` | Fabric | Durable death intents and ACK removals preserved across boot and reset |
+| `death-outbox.json` | Fabric | Durable death and victory intents with ACK state preserved across boot and reset |
+| `admitted-modifier.json` | Fabric | Generation, run ID and modifier pinned at admission |
 | `world-generation.json` | Executor and Fabric | Persistent world identity, use latch and assigned run |
 | `modifier.json` | Proxy | Generation-specific assignment and retirement of a particular run |
 | `status.json` | Fabric | Heartbeat, real player count, boot, world and retirement acknowledgement |
@@ -51,6 +52,8 @@ an existing used world. Invalid metadata cannot advertise readiness.
 {
   "schemaVersion": 2,
   "serverId": "a",
+  "protocolVersion": 5,
+  "installedModifiers": [],
   "state": "ready",
   "playerCount": 0,
   "updatedAt": "2026-10-13T05:00:00Z",
@@ -87,6 +90,7 @@ the retirement in `modifier.json`. Logout alone never schedules a wipe.
   "generationId": "fc11920a-40c1-439f-a78e-686f9bb51c2f",
   "runId": "dd1f1976-b27a-481a-845b-88860c8950ee",
   "modifier": "none",
+  "protocolVersion": 5,
   "state": "RETIRED"
 }
 ```
@@ -103,6 +107,8 @@ fresh and consistent with all four other records.
 {
   "schemaVersion": 2,
   "serverId": "a",
+  "protocolVersion": 5,
+  "installedModifiers": [],
   "state": "resetting",
   "playerCount": 0,
   "updatedAt": "2026-10-13T04:59:01.123Z",
@@ -116,7 +122,9 @@ fresh and consistent with all four other records.
 
 ## Reset request and durable expectation
 
-Each proof file contains one flat JSON object with unique keys.
+Each proof file contains one JSON object with unique keys. All fields are scalar
+except the heartbeat's optional `installedModifiers` array of distinct selector IDs.
+Require protocol 5 in both the heartbeat and assignment.
 `reset.pending.json` and `reset.request.json` must contain the same object.
 All seven fields are mandatory. IDs must be nonblank strings and `requestId`
 must differ from `previousGenerationId`. Timestamps use UTC ISO 8601 with `Z`.

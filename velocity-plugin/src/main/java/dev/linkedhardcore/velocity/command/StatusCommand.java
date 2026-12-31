@@ -1,6 +1,8 @@
 package dev.linkedhardcore.velocity.command;
 
 import com.velocitypowered.api.command.CommandSource;
+import com.velocitypowered.api.proxy.ConsoleCommandSource;
+import dev.linkedhardcore.velocity.routing.TransferHandler;
 import com.velocitypowered.api.command.SimpleCommand;
 import com.velocitypowered.api.proxy.ProxyServer;
 import dev.linkedhardcore.velocity.config.PluginConfig;
@@ -24,9 +26,11 @@ public final class StatusCommand implements SimpleCommand {
     private final PluginConfig config;
     private final Map<String, ServerStatus> servers;
     private final DeathCounterState deathCounters;
+    private final TransferHandler transfers;
 
     public StatusCommand(ProxyServer proxy, PluginConfig config, Map<String, ServerStatus> servers,
-                         DeathCounterState deathCounters) {
+                         DeathCounterState deathCounters, TransferHandler transfers) {
+        this.transfers = transfers;
         this.proxy = proxy;
         this.config = config;
         this.servers = servers;
@@ -36,6 +40,19 @@ public final class StatusCommand implements SimpleCommand {
     @Override
     public void execute(Invocation invocation) {
         CommandSource source = invocation.source();
+        String[] args = invocation.arguments();
+        if (args.length > 0 && "modifier".equalsIgnoreCase(args[0])) {
+            if (!(source instanceof ConsoleCommandSource) && !source.hasPermission("linkedhardcore.modifier")) {
+                source.sendMessage(Component.text("Modifier management requires linkedhardcore.modifier.", NamedTextColor.RED));
+                return;
+            }
+            try {
+                source.sendMessage(Component.text(transfers.modifier(args.length == 2 ? args[1] : ""), NamedTextColor.GOLD));
+            } catch (IllegalStateException e) {
+                source.sendMessage(Component.text("Could not save modifier selection.", NamedTextColor.RED));
+            }
+            return;
+        }
         source.sendMessage(Component.text("Linked Hardcore status").color(NamedTextColor.GOLD)
             .decorate(TextDecoration.BOLD));
 
@@ -52,8 +69,15 @@ public final class StatusCommand implements SimpleCommand {
 
         source.sendMessage(Component.text("--- Linked pool ---").color(NamedTextColor.AQUA));
         source.sendMessage(Component.text("--- Deaths ---").color(NamedTextColor.AQUA));
-        deathCounters.snapshot().stream()
-            .sorted(java.util.Comparator.comparing(DeathCounterState.DeathRecord::playerName))
+        var ranked = deathCounters.ranked();
+        int pages = Math.max(1, (ranked.size() + 19) / 20);
+        int page = 1;
+        if (args.length > 1) {
+            try { page = Math.clamp(Integer.parseInt(args[1]), 1, pages); }
+            catch (NumberFormatException ignored) { /* show first page */ }
+        }
+        source.sendMessage(Component.text("Page " + page + " of " + pages + " (/lh status <page>)"));
+        ranked.stream().skip(20L * (page - 1)).limit(20)
             .forEach(record -> source.sendMessage(Component.text("  " + record.playerName() + ": " + record.deaths())
                 .color(NamedTextColor.GRAY)));
         source.sendMessage(Component.text("  " + proxy.getPlayerCount() + " player(s) on proxy")

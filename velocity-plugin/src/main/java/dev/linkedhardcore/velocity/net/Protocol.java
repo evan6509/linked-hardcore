@@ -64,12 +64,13 @@ import java.util.UUID;
  *      long elapsedMillis, byte ended (0 or 1)
  *  [0x09,0x0a] WORLD_PLAYER_DIED, WORLD_ACK: UUID then generation string
  *  [0x0d,0x0e] scoped PREPARE, READY: reservation UUID
+ *  [0x0b,0x0c] DRAGON_VICTORY, COMPLETION_ACK: UUID then generation string
  * </pre>
  */
 public final class Protocol {
 
     public static final String CHANNEL_NAME = "linkedhardcore:main";
-    public static final int PROTOCOL_VERSION = 4;
+    public static final int PROTOCOL_VERSION = 5;
     public static final ChannelIdentifier CHANNEL = MinecraftChannelIdentifier.from(CHANNEL_NAME);
 
     public static final byte OP_PLAYER_DIED = 0x01;
@@ -81,10 +82,11 @@ public final class Protocol {
     public static final byte OP_DEATH_COUNTERS = 0x07;
     public static final byte OP_RUN_TIMER = 0x08;
     public static final byte OP_WORLD_PLAYER_DIED = 0x09;
-    public static final byte OP_WORLD_ACK = 0x0a;
-
+    public static final byte OP_DRAGON_VICTORY = 0x0b;
+    public static final byte OP_COMPLETION_ACK = 0x0c;
     public static final byte OP_SCOPED_PREPARE = 0x0d;
     public static final byte OP_SCOPED_READY = 0x0e;
+    public static final byte OP_WORLD_ACK = 0x0a;
 
     private Protocol() {
     }
@@ -110,34 +112,33 @@ public final class Protocol {
 
     /** Tries to decode a raw plugin-message payload. Returns empty if malformed or unknown opcode. */
     public static Optional<Inbound> decodeInbound(byte[] data) {
-        if (data == null || data.length < 1) {
+        if (data == null || data.length < 1 || data.length > 1_048_576) {
             return Optional.empty();
         }
         try {
             DataInputStream in = new DataInputStream(new ByteArrayInputStream(data));
             byte opcode = in.readByte();
-            return switch (opcode) {
+            Optional<Inbound> result = switch (opcode) {
                 case OP_PLAYER_DIED -> Optional.of(new Inbound(opcode, readUuid(in), null, null));
-                case OP_WORLD_PLAYER_DIED -> {
+                case OP_WORLD_PLAYER_DIED, OP_DRAGON_VICTORY -> {
                     UUID player = readUuid(in);
                     String generation = readString(in);
                     yield !generation.isBlank() && generation.length() <= 32_767 && in.available() == 0
                         ? Optional.of(new Inbound(opcode, player, null, generation)) : Optional.empty();
                 }
                 case OP_RESET_COMPLETE -> Optional.of(new Inbound(opcode, null, readString(in), null));
-                case OP_SCOPED_READY -> data.length == 17
-                    ? Optional.of(new Inbound(opcode, readUuid(in), null, null)) : Optional.empty();
+                case OP_SCOPED_READY -> in.available() == 16 ? Optional.of(new Inbound(opcode, readUuid(in), null, null)) : Optional.empty();
                 default -> {
                     // Unknown opcode — protocol drift between mod and plugin. Surface it rather than silently ignore.
                     yield Optional.empty();
                 }
             };
+            return in.available() == 0 ? result : Optional.empty();
         } catch (IOException e) {
             return Optional.empty();
         }
     }
 
-    /** A preparation is valid for exactly one reservation. */
     public static byte[] encodePrepareTransfer(UUID token) {
         ByteArrayDataOutput out = ByteStreams.newDataOutput();
         out.writeByte(OP_SCOPED_PREPARE);
@@ -145,7 +146,7 @@ public final class Protocol {
         return out.toByteArray();
     }
 
-    /** Legacy test vector only. V4 senders always include a reservation token. */
+    /** Legacy test vector only. */
     @Deprecated
     public static byte[] encodePrepareTransfer() {
         ByteArrayDataOutput out = ByteStreams.newDataOutput();
@@ -170,12 +171,16 @@ public final class Protocol {
 
     /** ACK the exact world-scoped event, retaining the legacy encoder for older senders. */
     public static byte[] encodeAck(UUID playerUuid, String generationId) {
-        if (generationId == null) return encodeAck(playerUuid);
+        return encodeEventAck(playerUuid, generationId, true);
+    }
+
+    public static byte[] encodeEventAck(UUID playerUuid, String generationId, boolean death) {
+        if (generationId == null && death) return encodeAck(playerUuid);
         if (generationId.isBlank() || generationId.length() > 32_767) {
             throw new IllegalArgumentException("Invalid death world generation");
         }
         ByteArrayDataOutput out = ByteStreams.newDataOutput();
-        out.writeByte(OP_WORLD_ACK);
+        out.writeByte(death ? OP_WORLD_ACK : OP_COMPLETION_ACK);
         writeUuid(out, playerUuid);
         writeString(out, generationId);
         return out.toByteArray();
@@ -189,13 +194,19 @@ public final class Protocol {
         ByteArrayDataOutput out = ByteStreams.newDataOutput();
         out.writeByte(OP_DEATH_COUNTERS);
         writeVarInt(out, counters.size());
+        int size = 1 + varIntSize(counters.size());
+        var seen = new java.util.HashSet<UUID>();
         for (DeathCounter counter : counters) {
-            if (counter == null || counter.playerUuid() == null || counter.playerName() == null || counter.deaths() < 0) {
+            if (counter == null || counter.playerUuid() == null || counter.playerName() == null || counter.deaths() < 0
+                    || counter.playerName().isBlank() || counter.playerName().length() > 32767 || !seen.add(counter.playerUuid())) {
                 throw new IllegalArgumentException("Invalid death counter");
             }
             writeUuid(out, counter.playerUuid());
             writeString(out, counter.playerName());
             writeVarInt(out, counter.deaths());
+            int bytes = counter.playerName().getBytes(StandardCharsets.UTF_8).length;
+            size += 16 + varIntSize(bytes) + bytes + varIntSize(counter.deaths());
+            if (size > 1_048_576) throw new IllegalArgumentException("Oversized counter frame");
         }
         return out.toByteArray();
     }
@@ -231,15 +242,21 @@ public final class Protocol {
 
     private static String readString(DataInputStream in) throws IOException {
         int length = readVarInt(in);
-        if (length < 0 || length > in.available()) {
+        if (length < 0 || length > 3 * 32767 || length > in.available()) {
             throw new IOException("Invalid string length: " + length);
         }
         byte[] bytes = new byte[length];
         in.readFully(bytes);
-        return StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString();
+        String value = StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString();
+        if (value.isBlank() || value.length() > 32767) throw new IOException("Invalid string");
+        return value;
     }
 
     /** Minecraft varint (7 bits per byte, high bit = continuation). */
+    private static int varIntSize(int n) {
+        return Math.max(1, (32 - Integer.numberOfLeadingZeros(n) + 6) / 7);
+    }
+
     private static void writeVarInt(ByteArrayDataOutput out, int value) {
         int remaining = value;
         while ((remaining & ~0x7F) != 0) {
@@ -249,13 +266,13 @@ public final class Protocol {
         out.writeByte(remaining);
     }
 
-    /** Minecraft varint. Returns -1 if the stream ended mid-varint. */
+    /** Canonical nonnegative Minecraft VarInt. */
     private static int readVarInt(DataInputStream in) throws IOException {
         int value = 0;
         int shift = 0;
         while (shift < 35) {
             int b = in.readByte() & 0xFF;
-            if ((shift == 28 && b > 7) || (shift > 0 && b == 0)) throw new IOException("Invalid length");
+            if ((shift == 28 && b > 7) || (shift > 0 && b == 0)) throw new IOException("Invalid VarInt");
             value |= (b & 0x7F) << shift;
             if ((b & 0x80) == 0) {
                 return value;

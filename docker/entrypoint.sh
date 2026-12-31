@@ -23,7 +23,7 @@ MODE="${MODE:-server}"
 SERVER_ID="${SERVER_ID:-a}"
 FORWARDING_SECRET="${FORWARDING_SECRET:-linkedhardcore-dev-secret-change-me}"
 MC_MEMORY="${MC_MEMORY:-3G}"
-TRANSFER_COUNTDOWN_SECONDS="${TRANSFER_COUNTDOWN_SECONDS:-5}"
+TRANSFER_COUNTDOWN_SECONDS="${TRANSFER_COUNTDOWN_SECONDS-5}"
 VELOCITY_PORT="${VELOCITY_PORT:-25577}"
 
 INSTALL_DIR="${INSTALL_DIR:-/opt/linkedhardcore/server}"
@@ -39,7 +39,7 @@ PROXY_DIR="${PROXY_DIR:-$SHARED_DIR/proxy}"
 # Directories listed in docs/RESET_CONTRACT.md that a wipe must remove.
 world_dirs=(world world_nether world_the_end playerdata stats advancements)
 
-# Each proof file is one flat object. A normal jq object parse silently keeps
+# Proof files are flat except for the installed modifier list. A normal jq object parse silently keeps
 # the last duplicate key (e.g. playerCount 1 followed by 0). Read the field
 # events before jq merges them, excluding only the final end-of-object event.
 reset_record() {
@@ -48,7 +48,14 @@ reset_record() {
         [inputs] | select((.[-1] | length) == 1)
         | reduce .[:-1][] as $entry ({};
             $entry[0][0] as $key
-            | if ($entry | length) != 2 or ($entry[0] | length) != 1
+            | if $key == "installedModifiers" and ($entry[0] | length) == 2 then
+                if ($entry | length) == 1 then .
+                elif (($entry[0][1] == 0 and (has($key) | not))
+                    or ($entry[0][1] > 0 and $entry[0][1] == (.[$key] | length)))
+                    and ($entry[1] == "manhunt" or $entry[1] == "sharedvitals" or $entry[1] == "deathswap")
+                then .[$key] += [$entry[1]]
+                else error("invalid or duplicate modifier list") end
+              elif ($entry | length) != 2 or ($entry[0] | length) != 1
                 or ($key | type) != "string" or has($key)
               then error("invalid or duplicate field")
               else .[$key] = $entry[1] end)
@@ -104,7 +111,11 @@ reset_proof() {
             select($w.generationId == $r.previousGenerationId and $w.used == true
                 and $w.ended == true and $w.runId == $r.previousRunId and ($w | agrees("completedResetId"; $w.generationId))
                 and $m.generationId == $w.generationId and $m.runId == $r.previousRunId
-                and $m.modifier == "none" and $m.state == "RETIRED" and ($m | has("transferToken") | not)
+                and $m.protocolVersion == 5 and $s.protocolVersion == 5
+                and ($m.modifier == "none" or
+                    (($m.modifier == "manhunt" or $m.modifier == "sharedvitals" or $m.modifier == "deathswap")
+                    and ($s.installedModifiers | type == "array" and index($m.modifier) != null)))
+                and $m.state == "RETIRED" and ($m | has("transferToken") | not)
                 and ($s | backend) and $s.state == "resetting" and $s.playerCount == 0
                 and ($s | agrees("resetSupported"; true))
                 and $s.worldUsed == true and $s.completedResetId == $w.completedResetId
@@ -167,10 +178,11 @@ complete_world_reset() {
 }
 
 initialize_world_identity() {
+    [[ "$SERVER_ID" != change-me && "$SERVER_ID" =~ [^[:space:]] ]] || return 1
     local data_dir="$1" d
     local dir="$data_dir/config/linkedhardcore"
     mkdir -p "$dir" || return 1
-    [ ! -e "$dir/world-generation.json" ] || return 0
+    [[ ! -e "$dir/world-generation.json" && ! -L "$dir/world-generation.json" ]] || return 0
     local used=false
     for d in "${world_dirs[@]}"; do
         if [ -e "$data_dir/$d" ]; then used=true; fi
@@ -212,11 +224,27 @@ ensure_server_properties() {
 ensure_mod_config() {
     local dir="$1/config/linkedhardcore"
     local cfg="$dir/config.json"
-    mkdir -p "$dir"
-    [ -f "$cfg" ] || printf '{}\n' > "$cfg"
-    jq --arg id "$SERVER_ID" --argjson cd "$TRANSFER_COUNTDOWN_SECONDS" \
-        '.serverId = $id | .transferCountdownSeconds = $cd' "$cfg" > "$cfg.tmp" \
-        && mv "$cfg.tmp" "$cfg"
+    if [[ ! "$TRANSFER_COUNTDOWN_SECONDS" =~ ^(0|[1-9][0-9]{0,9})$ ]] ||
+            (( TRANSFER_COUNTDOWN_SECONDS > 2147483647 )) ||
+            [[ "$SERVER_ID" == change-me || ! "$SERVER_ID" =~ [^[:space:]] ]]; then
+        log "Invalid server ID or countdown" >&2
+        return 1
+    fi
+    mkdir -p "$dir" || return 1
+    local input=/dev/null tmp
+    [[ ! -L "$cfg" ]] || return 1
+    if [[ -e "$cfg" ]]; then
+        [[ -f "$cfg" ]] || return 1
+        input="$cfg"
+    fi
+    tmp=$(mktemp "$dir/config.XXXXXX") || return 1
+    if ! jq -es --arg id "$SERVER_ID" --argjson cd "$TRANSFER_COUNTDOWN_SECONDS" --arg input "$input" \
+        '(if $input == "/dev/null" then {} elif length == 1 and (.[0]|type) == "object" then .[0]
+          else error("Invalid config") end) | .serverId = $id | .transferCountdownSeconds = $cd' "$input" > "$tmp" ||
+            ! mv "$tmp" "$cfg"; then
+        rm -f "$tmp"
+        return 1
+    fi
     log "mod config -> serverId=$SERVER_ID transferCountdownSeconds=$TRANSFER_COUNTDOWN_SECONDS ($cfg)"
 }
 
@@ -249,10 +277,10 @@ run_server() {
     # config/ and world/ are not part of the bake and are never touched here).
     cp -a "$INSTALL_DIR/." "$data_dir/"
 
+    ensure_mod_config "$data_dir" || exit 1
     prepare_world_at_boot "$data_dir" || exit 1
     ensure_eula "$data_dir"
     ensure_server_properties "$data_dir"
-    ensure_mod_config "$data_dir"
 
     # FabricProxy-Lite reads the forwarding secret straight from the environment
     # (its own FABRIC_PROXY_SECRET knob) — no toml post-editing needed.

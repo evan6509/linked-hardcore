@@ -35,11 +35,24 @@ public final class LinkedHardcoreMod implements DedicatedServerModInitializer {
     private static final Logger LOGGER = LoggerFactory.getLogger("linkedhardcore");
 
     private static ProxyMessenger messenger;
+    private static volatile ModifierSelector selector;
+
+    /** Safe from SERVER_STARTING onward. Recheck on gameplay hooks when a standby becomes active. */
+    public static boolean isModifierActive(String id) {
+        ModifierSelector current = selector;
+        return current != null && current.active(id);
+    }
 
     /** Durable companion seam. Failure must prevent the caller's completion commit. */
     public static String preparePlayerDeath(java.util.UUID player) {
         if (messenger == null) throw new IllegalStateException("Linked Hardcore messenger is not initialized");
         return messenger.preparePlayerDeath(player).generationId();
+    }
+
+    /** Commit a dragon victory before the companion saves its completion latch. */
+    public static String prepareRunCompletion(java.util.UUID player, String reason) {
+        if (messenger == null) throw new IllegalStateException("Linked Hardcore messenger is not initialized");
+        return messenger.prepareRunCompletion(player, reason);
     }
 
     public static String currentDeathGeneration() {
@@ -53,6 +66,19 @@ public final class LinkedHardcoreMod implements DedicatedServerModInitializer {
         LOGGER.info("[linkedhardcore] Initializing for server '{}'", config.serverId());
 
         StatusFileWriter statusWriter = new StatusFileWriter(config);
+        selector = new ModifierSelector(ModConfig.configDirectory().resolve("modifier.json"), statusWriter.generationId(),
+            net.fabricmc.loader.api.FabricLoader.getInstance()::isModLoaded);
+        statusWriter.setInstalledModifiers(selector.installed());
+        // Login queries precede player creation and every modifier's gameplay JOIN callbacks.
+        net.fabricmc.fabric.api.networking.v1.ServerLoginConnectionEvents.QUERY_START.register(
+            (handler, server, sender, synchronizer) -> {
+                try {
+                    selector.admit();
+                } catch (IllegalStateException error) {
+                    LOGGER.error("Refusing login with an invalid modifier assignment", error);
+                    handler.disconnect(net.minecraft.network.chat.Component.literal("Linked Hardcore modifier unavailable."));
+                }
+            });
         messenger = new ProxyMessenger(config, statusWriter::generationId);
         TransferCountdown transferCountdown = new TransferCountdown(config, messenger, statusWriter);
         messenger.setTransferCountdown(transferCountdown);

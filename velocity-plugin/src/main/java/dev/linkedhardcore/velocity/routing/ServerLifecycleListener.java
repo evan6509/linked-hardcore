@@ -37,7 +37,10 @@ public final class ServerLifecycleListener {
             } finally {
                 if (!admitted) player.disconnect(Component.text("This run is unavailable. Reconnect to join the current run."));
             }
-            if (admitted) DeathCounterBroadcaster.send(connection, deathCounters);
+            if (admitted) {
+                transferHandler.refreshName(player);
+                DeathCounterBroadcaster.send(connection, deathCounters);
+            }
         });
     }
 }

@@ -13,8 +13,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.nio.file.Path;
-import java.util.HashMap;
-import java.util.Map;
 import java.util.UUID;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
@@ -47,7 +45,10 @@ public final class ProxyMessenger implements TransferReadyNotifier {
     private final LongSupplier clock;
     private final DeathOutbox outbox;
     private record Attempt(ServerPlayer carrier, long sentAt) { }
-    private final Map<DeathOutbox.Death, Attempt> lastSent = new HashMap<>();
+    private Attempt lastSent;
+    private DeathOutbox.Terminal terminal;
+    private DeathOutbox.Death observedDeath;
+    private long retryWriteAt;
     private int nextReload;
     private boolean journalUnavailable;
     private volatile TransferCountdown transferCountdown;
@@ -64,7 +65,9 @@ public final class ProxyMessenger implements TransferReadyNotifier {
         this.config = config;
         this.generationId = generationId;
         this.clock = clock;
+        var legacy = new RunCompletionStore(outboxFile.resolveSibling("run-completion.json"), config.serverId());
         this.outbox = new DeathOutbox(outboxFile, config.serverId());
+        terminal = outbox.recover(generationId.get(), legacy.read());
     }
 
     /**
@@ -73,6 +76,7 @@ public final class ProxyMessenger implements TransferReadyNotifier {
      */
     public void setTransferCountdown(TransferCountdown transferCountdown) {
         this.transferCountdown = transferCountdown;
+        if (terminal != null || observedDeath != null) transferCountdown.recordDeath();
     }
 
     /** Registers payload types + the inbound receiver. Call once during mod init. */
@@ -96,42 +100,57 @@ public final class ProxyMessenger implements TransferReadyNotifier {
      * the proxy intercepts registered channels regardless. Instead, the pending
      * ACK entry is our failure detector.
      */
-    public void sendPlayerDied(ServerPlayer player) {
-        DeathOutbox.Death death = prepareIfPlaying(player.getUUID());
-        if (death == null || lastSent.containsKey(death)) return;
-        sendDeath(player, death);
-    }
-
-    /** Companion API: commit the exact report before persisting its completion latch. No send. */
-    public DeathOutbox.Death preparePlayerDeath(UUID player) {
-        DeathOutbox.Death death = prepareIfPlaying(player);
-        if (death == null) throw new IllegalStateException("Cannot commit a new death outside active play");
-        return death;
-    }
-
-    private DeathOutbox.Death prepareIfPlaying(UUID player) {
-        if (transferCountdown != null && !transferCountdown.acceptsDeath()) {
-            // The companion might have crashed after committing this exact intent but before
-            // saving its own completion latch. Do not manufacture an intent while protected.
-            outbox.refresh();
-            DeathOutbox.Death existing = new DeathOutbox.Death(player, generationId.get());
-            return outbox.current(existing.generationId()).contains(existing) ? existing : null;
-        }
-        try {
-            return outbox.prepare(player, generationId.get());
-        } finally {
-            // Freeze the group even if the journal failed and the caller must abort completion.
+    public synchronized void sendPlayerDied(ServerPlayer player) {
+        if (terminal == null && observedDeath == null) {
+            if (transferCountdown != null && !transferCountdown.acceptsDeath()) return;
+            observedDeath = new DeathOutbox.Death(player.getUUID(), generationId.get());
             if (transferCountdown != null) transferCountdown.recordDeath();
+            persistObservedDeath();
         }
+        if (terminal != null && !terminal.victory() && !terminal.acknowledged() && lastSent == null
+            && terminal.event().playerUuid().equals(player.getUUID())) sendEvent(player);
+    }
+
+    private void persistObservedDeath() {
+        retryWriteAt = clock.getAsLong() + 1000;
+        terminal = outbox.end(observedDeath, false);
+        observedDeath = null;
+        journalUnavailable = false;
+    }
+
+    public DeathOutbox.Death preparePlayerDeath(UUID player) {
+        return end(player, false).event();
+    }
+
+    public String prepareRunCompletion(UUID player, String reason) {
+        if (!"dragon_victory".equals(reason)) throw new IllegalArgumentException("Unknown completion reason");
+        return end(player, true).event().generationId();
+    }
+
+    /** A failed proposal belongs to the companion. Only an observed vanilla death retries its write here. */
+    private synchronized DeathOutbox.Terminal end(UUID player, boolean victory) {
+        if (observedDeath != null) throw new IllegalStateException("An observed death is awaiting persistence");
+        if (terminal == null) {
+            if (transferCountdown != null && !transferCountdown.acceptsDeath())
+                throw new IllegalStateException("Cannot commit a new event outside active play");
+            terminal = outbox.end(new DeathOutbox.Death(player, generationId.get()), victory);
+        }
+        if (transferCountdown != null) transferCountdown.recordDeath();
+        if (terminal.victory() != victory || !terminal.event().playerUuid().equals(player))
+            throw new IllegalStateException("A different event already ended this world");
+        return terminal;
     }
 
     public String currentGenerationId() {
         return generationId.get();
     }
 
-    private void sendDeath(ServerPlayer carrier, DeathOutbox.Death death) {
-        lastSent.put(death, new Attempt(carrier, clock.getAsLong()));
-        sendRetryable(carrier, Protocol.encodePlayerDied(death.playerUuid(), death.generationId()));
+    private void sendEvent(ServerPlayer carrier) {
+        lastSent = new Attempt(carrier, clock.getAsLong());
+        var event = terminal.event();
+        sendRetryable(carrier, Protocol.encodeWorldEvent(
+            terminal.victory() ? Protocol.OP_DRAGON_VICTORY : Protocol.OP_WORLD_PLAYER_DIED,
+            event.playerUuid(), event.generationId()));
     }
 
     private static void sendRetryable(ServerPlayer carrier, byte[] frame) {
@@ -178,70 +197,70 @@ public final class ProxyMessenger implements TransferReadyNotifier {
      * Retry expired deaths on a current connection. Respawn replaces the original
      * player entity, and another player can carry the event after a disconnect.
      */
-    public void checkPendingAcks(MinecraftServer server) {
+    public synchronized void checkPendingAcks(MinecraftServer server) {
+        long now = clock.getAsLong();
+        if (observedDeath != null) {
+            if (now < retryWriteAt) return;
+            try {
+                persistObservedDeath();
+            } catch (IllegalStateException unavailable) {
+                return;
+            }
+        }
         if (--nextReload <= 0) {
             try {
                 hasPendingDeath();
             } catch (IllegalStateException error) {
-                return; // A validated replacement is required before retrying.
+                return;
             }
         }
-        if (journalUnavailable) return;
-        var pending = outbox.current(generationId.get());
-        if (!lastSent.isEmpty()) lastSent.keySet().retainAll(pending);
-        if (pending.isEmpty()) return;
+        if (journalUnavailable || terminal == null || terminal.acknowledged()) return;
         if (transferCountdown != null) transferCountdown.recordDeath();
         var playerList = server.getPlayerList();
         var players = playerList.getPlayers();
         if (players.isEmpty()) {
-            lastSent.clear();
+            lastSent = null;
             return;
         }
-        long now = clock.getAsLong();
-        long timeout = config.ackTimeoutSeconds() * 1000L;
-        for (DeathOutbox.Death death : pending) {
-            ServerPlayer carrier = playerList.getPlayer(death.playerUuid());
-            if (carrier == null) carrier = players.getFirst();
-            Attempt attempt = lastSent.get(death);
-            if (attempt == null || attempt.carrier != carrier || now - attempt.sentAt >= timeout) {
-                sendDeath(carrier, death);
-            }
-        }
+        ServerPlayer carrier = playerList.getPlayer(terminal.event().playerUuid());
+        if (carrier == null) carrier = players.getFirst();
+        if (lastSent == null || lastSent.carrier != carrier
+            || now - lastSent.sentAt >= config.ackTimeoutSeconds() * 1000L) sendEvent(carrier);
     }
 
     @Override
-    public boolean hasPendingDeath() {
+    public synchronized boolean hasPendingDeath() {
         nextReload = 20;
         try {
-            outbox.refresh();
-            boolean pending = !outbox.current(generationId.get()).isEmpty();
+            var recovered = outbox.recover(generationId.get(), null);
+            if (terminal != null && !terminal.equals(recovered))
+                throw new IllegalStateException("Run end journal changed unexpectedly");
+            terminal = recovered;
             journalUnavailable = false;
-            return pending;
+            return observedDeath != null || terminal != null && !terminal.acknowledged();
         } catch (IllegalStateException error) {
-            if (!journalUnavailable) LOGGER.error("[linkedhardcore] Cannot verify pending deaths", error);
+            if (!journalUnavailable) LOGGER.error("[linkedhardcore] Cannot verify pending run end", error);
             journalUnavailable = true;
             throw error;
         }
     }
 
-    void handleInbound(MinecraftServer server, byte[] data) {
+    synchronized void handleInbound(MinecraftServer server, byte[] data) {
         Protocol.Inbound msg = Protocol.decode(data);
-        if (msg.isAck() && msg.playerUuid() != null) {
-            // A legacy ACK or an ACK for a retired world cannot clear an event.
+        if (msg.isAck() || msg.opcode() == Protocol.OP_COMPLETION_ACK) {
             try {
-                if (!generationId.get().equals(msg.generationId())) return;
-                DeathOutbox.Death event = new DeathOutbox.Death(msg.playerUuid(), msg.generationId());
-                if (!hasPendingDeath() || !outbox.current(msg.generationId()).contains(event)) return;
+                if (terminal == null || terminal.acknowledged() || !generationId.get().equals(msg.generationId())
+                    || terminal.victory() != (msg.opcode() == Protocol.OP_COMPLETION_ACK)
+                    || !terminal.event().equals(new DeathOutbox.Death(msg.playerUuid(), msg.generationId()))) return;
                 if (transferCountdown != null) transferCountdown.checkpointDeath();
-                if (outbox.acknowledge(msg.playerUuid(), msg.generationId())) {
-                    lastSent.remove(event);
-                    LOGGER.info("[linkedhardcore] Durable ACK received for {} in {}", msg.playerUuid(), msg.generationId());
-                }
+                terminal = outbox.acknowledge(terminal);
+                lastSent = null;
             } catch (IllegalStateException error) {
-                LOGGER.warn("[linkedhardcore] Retaining death until its ACK can be committed", error);
+                LOGGER.warn("[linkedhardcore] Retaining run end until its ACK can be committed", error);
             }
             return;
         }
+        if (!config.sidebar() && (msg.isDeathCounters() || msg.isRunTimer())) return;
         if (msg.isDeathCounters()) {
             DeathCounterDisplay.apply(server, msg.deathCounters());
             LOGGER.debug("[linkedhardcore] Updated death counter display with {} record(s)", msg.deathCounters().size());

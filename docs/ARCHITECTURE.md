@@ -43,7 +43,7 @@ agent, then becomes ready to receive the next transfer. Ping-pong forever.
   then verifies the generation and session on arrival. A disconnect cannot
   make a used world ready.
 - **Transfer.** `ProxyMessageListener` consumes world-scoped reports.
-  `TransferHandler` journals the death before ACK, retries WAIT or token-bound
+  `TransferHandler` journals a death or dragon victory before ACK, retries WAIT or token-bound
   PREPARE, and captures the occupants of configured source servers. Velocity
   checks actual destinations and retains missing participant UUIDs across
   restart. Only durable group commit releases the held destination.
@@ -55,7 +55,7 @@ agent, then becomes ready to receive the next transfer. Ping-pong forever.
   renders them in a sidebar. World resets do not erase the totals.
 - **Current run timer.** The proxy measures shared play time with a monotonic
   clock, pauses when everyone is offline, and checkpoints `run-timer.json` every
-  second during play. It freezes the timer on an accepted death and resets it
+  second during play. It freezes the timer on an accepted death or victory and resets it
   after a successful transfer. Backends receive `RUN_TIMER` snapshots and render
   `HH:MM:SS` above the death totals in the same sidebar.
 - **Polls readiness.** `StatusPoller` reads each backend's one-second
@@ -78,9 +78,13 @@ agent, then becomes ready to receive the next transfer. Ping-pong forever.
 
 ### Fabric mod (`fabric-mod/`) — identical on both servers
 
+- **Modifiers.** Velocity chooses one supported mode for each fresh run and
+  publishes a protocol 5 assignment. Fabric pins the selection during login.
+  Manhunt owns runner deaths and dragon victories. Victory triggers the same
+  handoff and leaves death totals unchanged.
 - **Death hook.** `PlayerDeathListener` subscribes
   `ServerLivingEntityEvents.AFTER_DEATH` (post-death, cannot be cancelled) and
-  sends `WORLD_PLAYER_DIED` for deaths during active play.
+  sends `WORLD_PLAYER_DIED` for eligible deaths outside Manhunt during active play.
 - **Countdown + spectator.** `TransferCountdown` handles `PREPARE_TRANSFER`: every
   online player is set to spectator and sees an on-screen action-bar countdown,
   then the mod sends `TRANSFER_READY` so the proxy moves everyone. Arrivals
