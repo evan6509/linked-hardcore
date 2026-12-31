@@ -39,30 +39,23 @@ agent, then becomes ready to receive the next transfer. Ping-pong forever.
 
 ### Velocity plugin (`velocity-plugin/`)
 
-- **Tracks backend lifecycle.** One `ServerStatus` per backend, with an explicit
-  state machine (below). `ServerLifecycleListener` marks a server `LIVE` when a
-  player connects and back to `READY` when its last player leaves (a `RESETTING`
-  server is never touched this way).
-- **Holds the linked player pool.** All players share one life pool — there are
-  no groups. The proxy transfers every connected player on a death.
-- **Listens on the messaging channel.** `ProxyMessageListener` handles
-  `PLAYER_DIED`, `TRANSFER_READY`, and `RESET_COMPLETE` (see `PROTOCOL.md`).
-- **Routes transfers.** `TransferHandler`:
-  1. ACKs the death.
-  2. Picks the first `READY` backend (other than the source) as the destination.
-     If one exists, sends `PREPARE_TRANSFER`; otherwise sends `WAIT_FOR_SERVER`
-     and holds a pending transfer.
-  3. On `TRANSFER_READY`, transfers every player on the proxy to the chosen
-     destination via `createConnectionRequest(...).connect()`.
-  4. Marks the vacated server `RESETTING`.
-  5. Signals the external agent via `ResetSignaller`
-     (file impl: `reset.request.json`; a webhook impl is a noted alternative).
+- **Routing.** `ServerLifecycleListener` denies a request while resolving it,
+  then verifies the generation and session on arrival. A disconnect cannot
+  make a used world ready.
+- **Transfer.** `ProxyMessageListener` consumes world-scoped reports.
+  `TransferHandler` journals a death or dragon victory before ACK, retries WAIT or token-bound
+  PREPARE, and captures the occupants of configured source servers. Velocity
+  checks actual destinations and retains missing participant UUIDs across
+  restart. Only durable group commit releases the held destination.
+- **Retirement.** Cleanup requires an empty source and the exact generation
+  and run acknowledgement. The executor verifies the matching request ID again
+  after stopping the JVM. The optional server plugin always remains parked.
 - **Death counters.** The proxy persists the authoritative per-player totals in
   `death-counters.json`, broadcasts snapshots to backends, and the Fabric mod
   renders them in a sidebar. World resets do not erase the totals.
 - **Current run timer.** The proxy measures shared play time with a monotonic
   clock, pauses when everyone is offline, and checkpoints `run-timer.json` every
-  second during play. It freezes the timer on an accepted death and resets it
+  second during play. It freezes the timer on an accepted death or victory and resets it
   after a successful transfer. Backends receive `RUN_TIMER` snapshots and render
   `HH:MM:SS` above the death totals in the same sidebar.
 - **Polls readiness.** `StatusPoller` reads each backend's one-second
@@ -85,22 +78,29 @@ agent, then becomes ready to receive the next transfer. Ping-pong forever.
 
 ### Fabric mod (`fabric-mod/`) — identical on both servers
 
+- **Modifiers.** Velocity chooses one supported mode for each fresh run and
+  publishes a protocol 5 assignment. Fabric pins the selection during login.
+  Manhunt owns runner deaths and dragon victories. Victory triggers the same
+  handoff and leaves death totals unchanged.
 - **Death hook.** `PlayerDeathListener` subscribes
   `ServerLivingEntityEvents.AFTER_DEATH` (post-death, cannot be cancelled) and
-  sends `PLAYER_DIED` for the player entity that actually died.
+  sends `WORLD_PLAYER_DIED` for eligible deaths outside Manhunt during active play.
 - **Countdown + spectator.** `TransferCountdown` handles `PREPARE_TRANSFER`: every
   online player is set to spectator and sees an on-screen action-bar countdown,
-  then the mod sends `TRANSFER_READY` so the proxy moves everyone. On the JOIN
-  event, players arriving in spectator are respawned into survival.
-- **Reliability.** `ProxyMessenger` tracks pending `PLAYER_DIED`s; un-acked
-  entries trigger a warning after `ackTimeoutSeconds` (see `PROTOCOL.md`).
+  then the mod sends `TRANSFER_READY` so the proxy moves everyone. Arrivals
+  stay protected until the exact destination assignment becomes `ACTIVE`.
+- **Reliability.** `ProxyMessenger` commits a durable death outbox before sending or
+  allowing a companion completion latch. It reloads current-generation reports after
+  restart, waits for a current carrier when empty, and removes only matching durable
+  ACKs. UUID/generation correlation and proxy lifecycle replay prevent delayed retries
+  from ending a later run or recounting deaths (see `PROTOCOL.md`).
 - **Status reporting.** `StatusFileWriter` atomically refreshes `status.json`
   every second and on lifecycle events. The mod never touches world/playerdata
   files.
 
-### External reset watcher (Sisyphus) — outside this repo
+### Reset executor
 
-Only the contract is defined here; see `docs/RESET_CONTRACT.md`.
+The Compose executor is in `docker/entrypoint.sh`. Manual installations follow `RESET_CONTRACT.md`.
 
 ## Server state machine
 
@@ -124,18 +124,18 @@ Transitions:
 | READY      | LIVE        | a player joins (group member arrives) |
 | LIVE       | TRANSFERRING | linked transfer begins |
 | TRANSFERRING | RESETTING | every requested connection succeeds and sources are empty |
-| TRANSFERRING | LIVE | transfer failure; never reset automatically |
+| TRANSFERRING | TRANSFERRING | failed moves keep the source closed pending recovery |
 | RESETTING  | READY       | expected request acknowledged by fresh new boot/world |
 
 ## The seam: plugin messaging
 
-The two modules are **deliberately decoupled**: zero compile-time dependency on
-each other's APIs. They only communicate over `linkedhardcore:main` with a
-byte-exact protocol. See `docs/PROTOCOL.md`.
+The backend and proxy compile against their own platform APIs. They share
+a strict checkpoint reader and communicate over `linkedhardcore:main` and
+atomic metadata files. See [the protocol](PROTOCOL.md).
 
-- Mod → proxy: clientbound custom payloads (`PLAYER_DIED`, `RESET_COMPLETE`, `TRANSFER_READY`).
-- Proxy → mod: serverbound custom payloads (`PREPARE_TRANSFER`, `WAIT_FOR_SERVER`,
-  `ACK`, `DEATH_COUNTERS`, `RUN_TIMER`).
+- The backend sends `WORLD_PLAYER_DIED`, `RESET_COMPLETE` and `TRANSFER_READY`.
+- Velocity sends `PREPARE_TRANSFER`, `WAIT_FOR_SERVER`, `WORLD_ACK`,
+  `DEATH_COUNTERS` and `RUN_TIMER`.
 
 The proxy gatekeeps both directions: it registers the channel in its
 `ChannelRegistrar` and sets `ForwardResult.handled()`, and it only accepts

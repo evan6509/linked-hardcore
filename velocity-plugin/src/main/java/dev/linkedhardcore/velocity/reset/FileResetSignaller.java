@@ -4,13 +4,13 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import dev.linkedhardcore.velocity.config.PluginConfig;
 import org.slf4j.Logger;
+import dev.linkedhardcore.common.CheckpointJson;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.util.Map;
 import java.util.stream.Collectors;
 
@@ -51,6 +51,13 @@ public final class FileResetSignaller implements ResetSignaller {
         }
         Files.createDirectories(dir);
         Path target = dir.resolve("reset.request.json");
+        for (Path existing : new Path[]{dir.resolve("reset.pending.json"), target}) {
+            if (Files.notExists(existing, java.nio.file.LinkOption.NOFOLLOW_LINKS)) continue;
+            ResetRequest prior = CheckpointJson.exact(existing, ResetRequest.class);
+            if (!prior.validFor(serverId) || !request.withPreviousBootId(prior.previousBootId()).equals(prior)) {
+                throw new IOException("Refusing to overwrite a different reset " + existing);
+            }
+        }
         // Persist the expectation first. A crash or a poll between these writes
         // cannot admit the old ready heartbeat, even after a proxy restart.
         writeAtomic(dir.resolve("reset.pending.json"), GSON.toJson(request));
@@ -63,11 +70,7 @@ public final class FileResetSignaller implements ResetSignaller {
         Path temporary = Files.createTempFile(target.getParent(), target.getFileName().toString(), ".tmp");
         try {
             Files.writeString(temporary, json, StandardCharsets.UTF_8);
-            try {
-                Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            } catch (AtomicMoveNotSupportedException ignored) {
-                Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING);
-            }
+            Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         } finally {
             Files.deleteIfExists(temporary);
         }

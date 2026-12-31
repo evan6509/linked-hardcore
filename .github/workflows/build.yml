@@ -1,0 +1,128 @@
+name: Build and release
+on:
+  push:
+    branches: [main, codex/development]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+# Serialize main pushes, including the builds, so a slower merge cannot
+# publish after its successor. Keep the other CI runs independent.
+concurrency:
+  group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'linked-hardcore-release' || github.run_id }}
+  queue: max
+env:
+  # The same run number survives retries. Validation-only runs leave gaps.
+  MOD_VERSION: 0.1.${{ github.run_number }}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        minecraft: ['26.2', '26.3', '26.4', '26.4.1']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        with:
+          distribution: temurin
+          java-version: '25'
+      - run: sudo apt-get update && sudo apt-get install -y jq python3-yaml
+      - name: Build and check installable artifacts
+        run: bash scripts/package_target.sh '${{ matrix.minecraft }}' "$MOD_VERSION"
+      - run: bash docker/tests/reset_contract_test.sh
+      - run: bash docker/tests/proxy_persistence_test.sh
+      - run: python3 docker/tests/proxy_config_test.py
+      - run: python3 docker/tests/build_prerequisites_test.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linked-hardcore-mc${{ matrix.minecraft }}
+          path: build/release/${{ env.MOD_VERSION }}/${{ matrix.minecraft }}/*.jar
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: test-results-mc${{ matrix.minecraft }}
+          overwrite: true
+          path: |
+            fabric-mod/build/test-results/
+            fabric-mod/build/${{ matrix.minecraft }}/test-results/
+            velocity-plugin/build/test-results/
+
+  server-plugin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Build and test the shared Spigot, Paper, Purpur and Folia JAR
+        run: ./gradlew -p server-plugin --no-daemon --max-workers=1 "-Pmod_version=$MOD_VERSION" clean build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linked-hardcore-server
+          path: server-plugin/build/libs/linked-hardcore-server-${{ env.MOD_VERSION }}.jar
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: test-results-server
+          overwrite: true
+          path: server-plugin/build/test-results/
+
+  downloads:
+    needs: [build, server-plugin]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: linked-hardcore-mc*
+          merge-multiple: true
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linked-hardcore-server
+          path: dist
+      - name: Validate and checksum the six tested JARs
+        run: |
+          bash scripts/publish_release.sh --verify-only
+          (cd dist && sha256sum ./*.jar > SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: minecraft-downloads
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  release:
+    needs: downloads
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: minecraft-downloads
+          path: dist
+      - run: (cd dist && sha256sum --check --strict SHA256SUMS)
+      - name: Publish verified backend and proxy JARs to GitHub Releases
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/publish_release.sh

@@ -42,7 +42,7 @@ import java.util.Map;
 @Plugin(
     id = "linkedhardcore",
     name = "Linked Hardcore",
-    version = "0.1.0",
+    version = BuildVersion.VERSION,
     description = "Linked life pool across multiple Fabric backends behind Velocity.",
     authors = {"linked-hardcore"}
 )
@@ -124,7 +124,7 @@ public final class LinkedHardcorePlugin {
             .aliases("lh")
             .plugin(this)
             .build();
-        proxy.getCommandManager().register(meta, new StatusCommand(proxy, config, servers, deathCounters));
+        proxy.getCommandManager().register(meta, new StatusCommand(proxy, config, servers, deathCounters, transferHandler));
     }
 
     /** A missing/corrupt lifecycle must not fall through to Velocity's default old-world routing. */

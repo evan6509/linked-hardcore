@@ -22,6 +22,7 @@ public final class BackendFixture {
         Map<String, Object> status = new LinkedHashMap<>(world);
         status.remove("used");
         status.put("worldUsed", used);
+        status.put("protocolVersion", dev.linkedhardcore.velocity.net.Protocol.PROTOCOL_VERSION);
         status.put("state", used ? "live" : "ready");
         status.put("playerCount", players);
         status.put("bootId", boot);

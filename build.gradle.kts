@@ -3,10 +3,14 @@ plugins {
 }
 
 group = "dev.linkedhardcore"
-version = "0.1.0"
+version = providers.gradleProperty("mod_version").get()
+require(version.toString().matches(Regex("""[0-9]+\.[0-9]+\.[0-9]+"""))) {
+    "mod_version must be a numeric major.minor.patch version"
+}
 
 subprojects {
     apply(plugin = "java")
+    sourceSets.named("main") { java.srcDir(rootProject.file("common/src/main/java")) }
 
     group = rootProject.group
     version = rootProject.version

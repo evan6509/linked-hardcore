@@ -2,14 +2,12 @@ package dev.linkedhardcore.fabric.config;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
-import com.google.gson.JsonParseException;
 import net.fabricmc.loader.api.FabricLoader;
 
 import java.io.IOException;
-import java.io.Reader;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.charset.StandardCharsets;
+import java.nio.file.StandardOpenOption;
 
 /**
  * Mod-side configuration, loaded from {@code config/linkedhardcore/config.json}.
@@ -31,14 +29,22 @@ public final class ModConfig {
 
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
-    public static final Path CONFIG_DIR = FabricLoader.getInstance().getConfigDir().resolve("linkedhardcore");
-    public static final Path CONFIG_FILE = CONFIG_DIR.resolve("config.json");
+    public static Path configDirectory() {
+        return FabricLoader.getInstance().getConfigDir().resolve("linkedhardcore");
+    }
 
     private final String serverId;
+    private boolean sidebar = true;
+
+    public boolean sidebar() { return sidebar; }
     private final int ackTimeoutSeconds;
     private final int transferCountdownSeconds;
 
     public ModConfig(String serverId, int ackTimeoutSeconds, int transferCountdownSeconds) {
+        requireServerId(serverId);
+        if (ackTimeoutSeconds <= 0 || transferCountdownSeconds < 0) {
+            throw new IllegalArgumentException("ackTimeoutSeconds must be positive and transferCountdownSeconds nonnegative");
+        }
         this.serverId = serverId;
         this.ackTimeoutSeconds = ackTimeoutSeconds;
         this.transferCountdownSeconds = transferCountdownSeconds;
@@ -57,39 +63,33 @@ public final class ModConfig {
         return transferCountdownSeconds;
     }
 
-    /** Loads config, throwing with a clear message if missing or malformed. */
+    public static void requireServerId(String id) {
+        if (id == null || id.isBlank() || !id.equals(id.strip()) || "change-me".equalsIgnoreCase(id)) {
+            throw new IllegalArgumentException("Set serverId to this backend's real ID before starting Linked Hardcore");
+        }
+    }
+
     public static ModConfig load() {
-        if (!Files.isRegularFile(CONFIG_FILE)) {
-            writeDefaultConfig();
-            return new ModConfig("change-me", 10, 5);
-        }
-        try (Reader reader = Files.newBufferedReader(CONFIG_FILE)) {
-            JsonConfig raw = GSON.fromJson(reader, JsonConfig.class);
-            if (raw == null) {
-                throw new JsonParseException("empty file");
-            }
-            String serverId = raw.serverId != null ? raw.serverId : "change-me";
-            int ackTimeout = raw.ackTimeoutSeconds != null ? raw.ackTimeoutSeconds : 10;
-            int countdown = raw.transferCountdownSeconds != null ? raw.transferCountdownSeconds : 5;
-            if (serverId.isBlank() || ackTimeout <= 0 || countdown < 0) {
-                throw new IllegalStateException("serverId must be non-blank, ackTimeoutSeconds must be positive, "
-                    + "and transferCountdownSeconds cannot be negative");
-            }
-            return new ModConfig(serverId, ackTimeout, countdown);
-        } catch (IOException | JsonParseException e) {
-            throw new IllegalStateException("Malformed mod config " + CONFIG_FILE + ": " + e.getMessage(), e);
-        }
+        return load(configDirectory().resolve("config.json"));
     }
 
-    private static void writeDefaultConfig() {
+    /** Generate a template, but never start play or stamp a world with a placeholder ID. */
+    static ModConfig load(Path file) {
         try {
-            Files.createDirectories(CONFIG_DIR);
-            Files.writeString(CONFIG_FILE, GSON.toJson(new JsonConfig("change-me", 10, 5)), StandardCharsets.UTF_8);
-        } catch (IOException e) {
-            throw new IllegalStateException("Could not create mod config " + CONFIG_FILE + ": " + e.getMessage(), e);
+            if (Files.notExists(file)) {
+                Files.createDirectories(file.getParent());
+                Files.writeString(file, GSON.toJson(new JsonConfig("change-me", 10, 5, true)), StandardOpenOption.CREATE_NEW);
+            }
+            Metadata raw = Metadata.read(file);
+            ModConfig config = new ModConfig(raw.string("serverId"), raw.integer("ackTimeoutSeconds", 10),
+                raw.integer("transferCountdownSeconds", 5));
+            config.sidebar = raw.bool("sidebar", true);
+            return config;
+        } catch (IOException | IllegalArgumentException e) {
+            throw new IllegalStateException("Invalid mod config " + file + ": " + e.getMessage(), e);
         }
     }
 
-    private record JsonConfig(String serverId, Integer ackTimeoutSeconds, Integer transferCountdownSeconds) {
+    private record JsonConfig(String serverId, Integer ackTimeoutSeconds, Integer transferCountdownSeconds, boolean sidebar) {
     }
 }

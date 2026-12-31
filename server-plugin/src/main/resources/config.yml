@@ -1,0 +1,4 @@
+# See README before opting into velocity. Never connect a reset executor.
+mode: standalone
+server-id: ""
+countdown-seconds: 5

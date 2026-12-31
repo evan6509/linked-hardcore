@@ -30,12 +30,12 @@ class ServerLifecycleListenerTest {
         when(player.getCurrentServer()).thenReturn(Optional.of(connection));
         when(destination.getPlayersConnected()).thenReturn(List.of());
         TransferHandler handler = mock(TransferHandler.class);
-        when(handler.onBackendJoined("beta")).thenReturn(true);
+        when(handler.onBackendJoined("beta", player)).thenReturn(true);
         DeathCounterState counters = new DeathCounterState();
         UUID uuid = UUID.randomUUID();
         counters.restore(new DeathCounterState.DeathRecord(uuid, "player", 7));
         new ServerLifecycleListener(handler, counters).onServerConnected(new ServerPostConnectEvent(player, null));
-        verify(handler).onBackendJoined("beta");
+        verify(handler).onBackendJoined("beta", player);
         ArgumentCaptor<byte[]> frame = ArgumentCaptor.forClass(byte[].class);
         verify(connection).sendPluginMessage(eq(Protocol.CHANNEL), frame.capture());
         assertArrayEquals(Protocol.encodeDeathCounters(List.of(new Protocol.DeathCounter(uuid, "player", 7))), frame.getValue());
@@ -50,7 +50,7 @@ class ServerLifecycleListenerTest {
         when(connection.getServerInfo()).thenReturn(info);
         when(player.getCurrentServer()).thenReturn(Optional.of(connection));
         TransferHandler handler = mock(TransferHandler.class);
-        when(handler.onBackendJoined("retired")).thenReturn(false);
+        when(handler.onBackendJoined("retired", player)).thenReturn(false);
         new ServerLifecycleListener(handler, new DeathCounterState()).onServerConnected(new ServerPostConnectEvent(player, null));
         verify(player).disconnect(any());
         verify(connection, never()).sendPluginMessage(any(), any(byte[].class));
