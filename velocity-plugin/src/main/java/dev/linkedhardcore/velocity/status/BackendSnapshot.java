@@ -11,7 +11,7 @@ import java.time.Instant;
 /** A heartbeat is useful for routing only when it agrees with the durable world identity. */
 public record BackendSnapshot(int schemaVersion, String serverId, String state, Integer playerCount,
                               String updatedAt, String bootId, String generationId,
-                              String completedResetId, Boolean worldUsed) {
+                              String completedResetId, Boolean worldUsed, java.util.Set<String> installedModifiers) {
     private static final Gson GSON = new Gson();
 
     public static BackendSnapshot read(PluginConfig.BackendServer backend, int staleSeconds) {
@@ -26,9 +26,8 @@ public record BackendSnapshot(int schemaVersion, String serverId, String state, 
     private static BackendSnapshot read(PluginConfig.BackendServer backend, int staleSeconds, boolean requireUseAgreement) {
         try {
             Path path = Path.of(backend.statusFile());
-            BackendSnapshot snapshot = GSON.fromJson(Files.readString(path), BackendSnapshot.class);
-            WorldGeneration world = GSON.fromJson(Files.readString(path.resolveSibling("world-generation.json")),
-                WorldGeneration.class);
+            BackendSnapshot snapshot = heartbeat(path);
+            WorldGeneration world = generation(path);
             Instant oldest = Instant.now().minusSeconds(staleSeconds);
             if (snapshot == null || world == null || snapshot.schemaVersion != 2 || world.schemaVersion != 2
                 || !backend.serverId().equals(snapshot.serverId) || !backend.serverId().equals(world.serverId)
@@ -54,9 +53,8 @@ public record BackendSnapshot(int schemaVersion, String serverId, String state, 
     public static BackendSnapshot readIdentity(PluginConfig.BackendServer backend) {
         try {
             Path path = Path.of(backend.statusFile());
-            BackendSnapshot snapshot = GSON.fromJson(Files.readString(path), BackendSnapshot.class);
-            WorldGeneration world = GSON.fromJson(Files.readString(path.resolveSibling("world-generation.json")),
-                WorldGeneration.class);
+            BackendSnapshot snapshot = heartbeat(path);
+            WorldGeneration world = generation(path);
             if (snapshot == null || world == null || snapshot.schemaVersion != 2 || world.schemaVersion != 2
                 || !backend.serverId().equals(snapshot.serverId) || !backend.serverId().equals(world.serverId)
                 || snapshot.bootId == null || snapshot.bootId.isBlank() || snapshot.generationId == null
@@ -65,6 +63,23 @@ public record BackendSnapshot(int schemaVersion, String serverId, String state, 
         } catch (Exception ignored) {
             return null;
         }
+    }
+
+    private static WorldGeneration generation(Path path) throws java.io.IOException {
+        var raw = GSON.fromJson(Files.readString(path.resolveSibling("world-generation.json")), com.google.gson.JsonObject.class);
+        if (!raw.getAsJsonPrimitive("used").isBoolean()) throw new java.io.IOException("Invalid used flag");
+        return GSON.fromJson(raw, WorldGeneration.class);
+    }
+
+    private static BackendSnapshot heartbeat(Path path) throws java.io.IOException {
+        var raw = GSON.fromJson(Files.readString(path), com.google.gson.JsonObject.class);
+        if (!raw.getAsJsonPrimitive("worldUsed").isBoolean() || !raw.getAsJsonPrimitive("playerCount").isNumber())
+            throw new java.io.IOException("Invalid heartbeat types");
+        BackendSnapshot status = GSON.fromJson(raw, BackendSnapshot.class);
+        if (status.playerCount < 0 || (!status.worldUsed && status.playerCount > 0)
+                || (!"resetting".equals(status.state) && !(status.worldUsed ? "live" : "ready").equals(status.state)))
+            throw new java.io.IOException("Inconsistent use evidence");
+        return status;
     }
 
     public boolean prepared() {

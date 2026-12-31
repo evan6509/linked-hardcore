@@ -28,15 +28,21 @@ public final class DeathCounterDisplay {
     }
 
     public static void apply(MinecraftServer server, List<Protocol.DeathCounter> counters) {
-        Scoreboard scoreboard = server.getScoreboard();
+        apply(server.getScoreboard(), counters);
+    }
+
+    static void apply(Scoreboard scoreboard, List<Protocol.DeathCounter> counters) {
         Objective objective = objective(scoreboard);
+        if (objective == null) return;
 
         Set<String> currentNames = new HashSet<>();
         currentNames.add(RUN_TIMER_ROW);
         for (Protocol.DeathCounter counter : counters) {
-            currentNames.add(counter.playerName());
-            scoreboard.getOrCreatePlayerScore(ScoreHolder.forNameOnly(counter.playerName()), objective)
-                .set(Math.max(0, counter.deaths()));
+            String key = "lh:" + counter.playerUuid();
+            currentNames.add(key);
+            var score = scoreboard.getOrCreatePlayerScore(ScoreHolder.forNameOnly(key), objective);
+            score.display(Component.literal(counter.playerName()));
+            score.set(counter.deaths());
         }
         List<String> staleNames = new ArrayList<>();
         for (PlayerScoreEntry entry : scoreboard.listPlayerScores(objective)) {
@@ -52,6 +58,7 @@ public final class DeathCounterDisplay {
     public static void applyRunTimer(MinecraftServer server, Protocol.RunTimer timer) {
         Scoreboard scoreboard = server.getScoreboard();
         Objective objective = objective(scoreboard);
+        if (objective == null) return;
         var score = scoreboard.getOrCreatePlayerScore(ScoreHolder.forNameOnly(RUN_TIMER_ROW), objective);
         score.set(Integer.MAX_VALUE);
         score.numberFormatOverride(BlankFormat.INSTANCE);
@@ -62,6 +69,10 @@ public final class DeathCounterDisplay {
 
     private static Objective objective(Scoreboard scoreboard) {
         Objective objective = scoreboard.getObjective(OBJECTIVE_NAME);
+        if (objective != null && (objective.getCriteria() != ObjectiveCriteria.DUMMY
+                || !Component.literal("Deaths").equals(objective.getDisplayName())
+                || scoreboard.listPlayerScores(objective).stream().noneMatch(e -> RUN_TIMER_ROW.equals(e.owner())
+                    && e.value() == Integer.MAX_VALUE))) return null;
         if (objective == null) {
             objective = scoreboard.addObjective(
                 OBJECTIVE_NAME,
@@ -70,9 +81,9 @@ public final class DeathCounterDisplay {
                 ObjectiveCriteria.RenderType.INTEGER,
                 false,
                 null);
-        }
-        if (scoreboard.getDisplayObjective(DisplaySlot.SIDEBAR) != objective) {
-            scoreboard.setDisplayObjective(DisplaySlot.SIDEBAR, objective);
+            scoreboard.getOrCreatePlayerScore(ScoreHolder.forNameOnly(RUN_TIMER_ROW), objective).set(Integer.MAX_VALUE);
+            if (scoreboard.getDisplayObjective(DisplaySlot.SIDEBAR) == null)
+                scoreboard.setDisplayObjective(DisplaySlot.SIDEBAR, objective);
         }
 
         return objective;

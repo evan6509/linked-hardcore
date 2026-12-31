@@ -60,12 +60,10 @@ public final class StatusPoller {
 
     /** Refreshes under the transfer lock so no status publication can cancel a scheduled reset. */
     void pollOnce() {
-        for (String name : config.backendServers().keySet()) {
-            try {
-                transferHandler.onServerReady(name);
-            } catch (RuntimeException e) {
-                logger.error("[linkedhardcore] Lifecycle checkpoint failed; will retry without admitting the ended run", e);
-            }
+        try {
+            transferHandler.pollServers();
+        } catch (RuntimeException e) {
+            logger.error("[linkedhardcore] Lifecycle checkpoint failed. Will retry with admission closed.", e);
         }
     }
 }

@@ -41,8 +41,10 @@ A blocked spectator change causes a kick. The normal server rules for items,
 experience, spawn and damage still apply. Starting again preserves world
 progress and inventories as left by those rules.
 
-Keep `life.json` with the installation. Its atomic replacements persist the
-first death and standalone mode restoration by UUID before changing players.
+Keep `life.json` and the `restore/` directory together. The run journal persists
+the first death. Each standalone mode is saved atomically in `restore/<uuid>.json`
+before spectating and removed only after the restored player data is saved.
+On upgrade the old map migrates automatically. Back up both before downgrading.
 Start or stop restores prior modes when players are available, including on
 later joins or respawns. Existing spectators stay spectators. Cancelled
 restorations retry. A server restart resumes the saved state. Stop and allow

@@ -20,6 +20,8 @@ public final class ServerLifecycleListener {
     public void onServerPreConnect(ServerPreConnectEvent event) {
         if (!event.getResult().isAllowed()) return;
         String requested = event.getResult().getServer().orElse(event.getOriginalServer()).getServerInfo().getName();
+        // Velocity otherwise retains its original allowed route if checkpointing throws.
+        event.setResult(ServerPreConnectEvent.ServerResult.denied());
         event.setResult(transferHandler.connectionServer(event.getPlayer().getCurrentServer().isEmpty(), requested)
             .map(ServerPreConnectEvent.ServerResult::allowed).orElseGet(ServerPreConnectEvent.ServerResult::denied));
     }
@@ -32,6 +34,7 @@ public final class ServerLifecycleListener {
                     "This run has ended. Reconnect to join the current run."));
                 return;
             }
+            transferHandler.refreshName(event.getPlayer());
             // Post-connect guarantees a player-backed route for the first arrival.
             DeathCounterBroadcaster.send(connection, deathCounters);
         });

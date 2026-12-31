@@ -86,4 +86,20 @@ class StatusPollerTest {
         TransferHandler handler = new TransferHandler(proxy, config, statuses, new FileResetSignaller(config, logger), logger);
         return new StatusPoller(this, proxy, config, statuses, handler, logger);
     }
+
+    @Test void stringFlagsAndContradictoryCountsAreNeverReady() throws Exception {
+        var backend = new PluginConfig.BackendServer("alpha", "a", directory.resolve("status.json").toString());
+        for (String name : List.of("world-generation.json", "status.json")) {
+            BackendFixture.publish(directory, "a", "world", "boot", false, 0, null);
+            Path path = directory.resolve(name);
+            String bad = Files.readString(path).replace("false", "\"invalid\"");
+            Files.writeString(path, bad);
+            org.junit.jupiter.api.Assertions.assertNull(BackendSnapshot.read(backend, 60));
+            org.junit.jupiter.api.Assertions.assertNull(BackendSnapshot.readIdentity(backend));
+            assertEquals(bad, Files.readString(path));
+        }
+        BackendFixture.publish(directory, "a", "world", "boot", false, 1, null);
+        org.junit.jupiter.api.Assertions.assertNull(BackendSnapshot.read(backend, 60));
+    }
+
 }

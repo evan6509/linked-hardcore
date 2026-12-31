@@ -44,6 +44,15 @@ public final class TransferCountdown {
     private volatile Long countdownEnd;
     /** Whether we are waiting for an available server (showing the waiting bar). */
     private volatile boolean waitingForServer;
+    // This JVM hosts a single generation. Late joins must stay spectators even after readiness.
+    private volatile boolean runEnded;
+    private int ticksUntilCheck;
+    private long nextBar;
+    private int lastSecond = -1;
+
+    public void endLocally() {
+        runEnded = true;
+    }
 
     public TransferCountdown(ModConfig config, TransferReadyNotifier notifier) {
         this.config = config;
@@ -56,7 +65,9 @@ public final class TransferCountdown {
      * sends PREPARE_TRANSFER. Called on the server thread.
      */
     public void waitForServer(MinecraftServer server) {
+        if (waitingForServer) return;
         countdownEnd = null;
+        runEnded = true;
         waitingForServer = true;
         LOGGER.info("[linkedhardcore] Waiting for an available server; spectating {} player(s)", server.getPlayerCount());
         spectateAll(server);
@@ -69,12 +80,14 @@ public final class TransferCountdown {
      * arrives from the proxy (i.e. a destination server is ready).
      */
     public void start(MinecraftServer server) {
+        runEnded = true;
         waitingForServer = false;
         countdownEnd = System.currentTimeMillis() + config.transferCountdownSeconds() * 1000L;
         LOGGER.info("[linkedhardcore] Starting transfer countdown ({}s); spectating {} player(s)",
             config.transferCountdownSeconds(), server.getPlayerCount());
         spectateAll(server);
-        showBar(server, countdownText(config.transferCountdownSeconds()));
+        lastSecond = config.transferCountdownSeconds();
+        showBar(server, countdownText(lastSecond));
     }
 
     /**
@@ -83,8 +96,9 @@ public final class TransferCountdown {
      * {@code TRANSFER_READY} when the countdown finishes.
      */
     public void tick(MinecraftServer server) {
+        if (runEnded && --ticksUntilCheck <= 0) spectateAll(server);
         if (waitingForServer) {
-            showBar(server, WAITING_TEXT);
+            if (System.currentTimeMillis() >= nextBar) showBar(server, WAITING_TEXT);
             return;
         }
         Long end = countdownEnd;
@@ -98,7 +112,11 @@ public final class TransferCountdown {
             notifier.notifyTransferReady(server);
             return;
         }
-        showBar(server, countdownText((int) Math.ceil(remainingMillis / 1000.0)));
+        int seconds = (int) Math.ceil(remainingMillis / 1000.0);
+        if (seconds != lastSecond) {
+            lastSecond = seconds;
+            showBar(server, countdownText(seconds));
+        }
     }
 
     /**
@@ -106,6 +124,10 @@ public final class TransferCountdown {
      * spectator state applied before the transfer. Called on the JOIN event.
      */
     public void respawnOnJoin(ServerPlayer player) {
+        if (runEnded) {
+            spectatePlayer(player);
+            return;
+        }
         if (player.gameMode() == GameType.SPECTATOR) {
             player.setGameMode(GameType.SURVIVAL);
             LOGGER.info("[linkedhardcore] Respawning {} into play", player.getName().getString());
@@ -115,8 +137,9 @@ public final class TransferCountdown {
     private void spectateAll(MinecraftServer server) {
         // Vanilla respawn replaces the player in this list, so iterate a snapshot.
         for (ServerPlayer player : List.copyOf(server.getPlayerList().getPlayers())) {
-            spectatePlayer(player);
+            if (player.gameMode() != GameType.SPECTATOR || player.getHealth() <= 0) spectatePlayer(player);
         }
+        ticksUntilCheck = 20;
     }
 
     static void spectatePlayer(ServerPlayer player) {
@@ -137,7 +160,8 @@ public final class TransferCountdown {
             .append(Component.literal("§c..."));
     }
 
-    private static void showBar(MinecraftServer server, Component text) {
+    private void showBar(MinecraftServer server, Component text) {
+        nextBar = System.currentTimeMillis() + 1000;
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
             player.connection.send(new ClientboundSetActionBarTextPacket(text));
         }

@@ -23,7 +23,7 @@ MODE="${MODE:-server}"
 SERVER_ID="${SERVER_ID:-a}"
 FORWARDING_SECRET="${FORWARDING_SECRET:-linkedhardcore-dev-secret-change-me}"
 MC_MEMORY="${MC_MEMORY:-3G}"
-TRANSFER_COUNTDOWN_SECONDS="${TRANSFER_COUNTDOWN_SECONDS:-5}"
+TRANSFER_COUNTDOWN_SECONDS="${TRANSFER_COUNTDOWN_SECONDS-5}"
 VELOCITY_PORT="${VELOCITY_PORT:-25577}"
 
 INSTALL_DIR="${INSTALL_DIR:-/opt/linkedhardcore/server}"
@@ -52,28 +52,31 @@ wipe_world() {
 reset_is_safe() {
     local data_dir="$1"
     local dir="$data_dir/config/linkedhardcore"
-    [ -f "$dir/status.json" ] && jq -e --arg id "$SERVER_ID" --slurpfile request "$dir/reset.request.json" '
-        .schemaVersion == 2 and .serverId == $id and .state == "resetting" and .playerCount == 0
-        and ($request[0].schemaVersion == 2) and ($request[0].serverId == $id)
-        and (.generationId == $request[0].previousGenerationId)
-        and (.bootId == $request[0].previousBootId)
-        and ((.updatedAt | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) > (now - 5))
-    ' "$dir/status.json" >/dev/null 2>&1
+    jq -ser --arg id "$SERVER_ID" --arg stopped "${2:-}" \
+        --slurpfile request "$dir/reset.request.json" --slurpfile pending "$dir/reset.pending.json" \
+        --slurpfile world "$dir/world-generation.json" '
+        select(length == 1) | .[0] | $request[0] as $r | $world[0] as $w |
+        select(($request | length) == 1 and $request == $pending and ($world | length) == 1
+        and .schemaVersion == 2 and .serverId == $id and .state == "resetting" and .playerCount == 0
+        and $w.schemaVersion == 2 and $w.serverId == $id and $w.generationId == .generationId
+        and $r.schemaVersion == 2 and $r.serverId == $id
+        and ([$r.requestId,$r.previousGenerationId,$r.previousBootId,$r.completedRunId] | all(type == "string" and test("[^[:space:]]")))
+        and $r.requestId != $r.previousGenerationId and .generationId == $r.previousGenerationId
+        and .bootId == $r.previousBootId and .acknowledgedResetId == $r.requestId
+        and .acknowledgedRunId == $r.completedRunId
+        and (if $stopped == "" then ((.updatedAt | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) as $t | now as $n | $t > ($n - 5) and $t <= ($n + 5))
+             else ($r | @base64) == $stopped end)) | $r | @base64
+    ' "$dir/status.json" 2>/dev/null
 }
 
-# Called only with the old JVM stopped. Keep the pending expectation until the
-# proxy observes this exact generation in the new JVM's heartbeat.
+# Recheck the exact authorized request after shutdown, even if TERM took over five seconds.
 complete_world_reset() {
-    local data_dir="$1"
+    local data_dir="$1" authorization="${2:-}"
     local dir="$data_dir/config/linkedhardcore"
     local request="$dir/reset.request.json"
-    jq -e --arg id "$SERVER_ID" '.schemaVersion == 2 and .serverId == $id
-        and (.requestId | type == "string" and length > 0)
-        and (.previousGenerationId | type == "string" and length > 0)
-        and (.previousBootId | type == "string" and length > 0)
-        and (.requestId != .previousGenerationId)' "$request" >/dev/null
     local generation
-    generation=$(jq -r '.requestId' "$request")
+    [ -n "$authorization" ] && reset_is_safe "$data_dir" "$authorization" >/dev/null || return 1
+    generation=$(printf '%s' "$authorization" | base64 -d | jq -er '.requestId') || return 1
     wipe_world "$data_dir"
     jq -n --arg id "$SERVER_ID" --arg generation "$generation" '{
         schemaVersion: 2, serverId: $id, generationId: $generation,
@@ -85,10 +88,11 @@ complete_world_reset() {
 }
 
 initialize_world_identity() {
+    [[ "$SERVER_ID" != change-me && "$SERVER_ID" =~ [^[:space:]] ]] || return 1
     local data_dir="$1"
     local dir="$data_dir/config/linkedhardcore"
     mkdir -p "$dir"
-    [ ! -e "$dir/world-generation.json" ] || return 0
+    [[ ! -e "$dir/world-generation.json" && ! -L "$dir/world-generation.json" ]] || return 0
     local used=false
     for d in "${world_dirs[@]}"; do
         if [ -e "$data_dir/$d" ]; then used=true; fi
@@ -130,11 +134,23 @@ ensure_server_properties() {
 ensure_mod_config() {
     local dir="$1/config/linkedhardcore"
     local cfg="$dir/config.json"
-    mkdir -p "$dir"
-    [ -f "$cfg" ] || printf '{}\n' > "$cfg"
-    jq --arg id "$SERVER_ID" --argjson cd "$TRANSFER_COUNTDOWN_SECONDS" \
-        '.serverId = $id | .transferCountdownSeconds = $cd' "$cfg" > "$cfg.tmp" \
-        && mv "$cfg.tmp" "$cfg"
+    if [[ ! "$TRANSFER_COUNTDOWN_SECONDS" =~ ^(0|[1-9][0-9]{0,9})$ ]] ||
+            (( TRANSFER_COUNTDOWN_SECONDS > 2147483647 )) ||
+            [[ "$SERVER_ID" == change-me || ! "$SERVER_ID" =~ [^[:space:]] ]]; then
+        log "Invalid server ID or countdown" >&2
+        return 1
+    fi
+    mkdir -p "$dir" || return 1
+    local input=/dev/null tmp
+    if [[ -e "$cfg" ]]; then input="$cfg"; fi
+    tmp=$(mktemp "$dir/config.XXXXXX") || return 1
+    if ! jq -es --arg id "$SERVER_ID" --argjson cd "$TRANSFER_COUNTDOWN_SECONDS" --arg input "$input" \
+        '(if $input == "/dev/null" then {} elif length == 1 and (.[0]|type) == "object" then .[0]
+          else error("Invalid config") end) | .serverId = $id | .transferCountdownSeconds = $cd' "$input" > "$tmp" ||
+            ! mv "$tmp" "$cfg"; then
+        rm -f "$tmp"
+        return 1
+    fi
     log "mod config -> serverId=$SERVER_ID transferCountdownSeconds=$TRANSFER_COUNTDOWN_SECONDS ($cfg)"
 }
 
@@ -148,21 +164,24 @@ run_server() {
     # config/ and world/ are not part of the bake and are never touched here).
     cp -a "$INSTALL_DIR/." "$data_dir/"
 
-    # A reset request left over from a previous run (e.g. the container was
-    # stopped between kill and wipe) must still be honoured before we boot.
-    if [ -f "$reset_file" ]; then
-        log "reset request present at boot; wiping world before start"
-        complete_world_reset "$data_dir"
+    # A leftover request alone never authorizes deletion. Boot the same generation
+    # so the proxy can rebind its request and Fabric can acknowledge this boot.
+    # If the new identity was already committed, only finish consuming the request.
+    if [ -f "$reset_file" ] && jq -e --arg id "$SERVER_ID" --slurpfile request "$reset_file" '
+        .serverId == $id and $request[0].serverId == $id and .used == false
+        and .generationId != null and .generationId == .completedResetId
+        and .generationId == $request[0].requestId' "$data_dir/config/linkedhardcore/world-generation.json" >/dev/null; then
+        rm -f "$reset_file"
     fi
 
     # Never boot with a stale status: the proxy's poller must not act on a state
     # from a previous process. The mod rewrites status.json on SERVER_STARTED.
     rm -f "$data_dir/config/linkedhardcore/status.json"
 
+    ensure_mod_config "$data_dir"
     initialize_world_identity "$data_dir"
     ensure_eula "$data_dir"
     ensure_server_properties "$data_dir"
-    ensure_mod_config "$data_dir"
 
     # FabricProxy-Lite reads the forwarding secret straight from the environment
     # (its own FABRIC_PROXY_SECRET knob) — no toml post-editing needed.
@@ -183,7 +202,7 @@ run_server() {
     # for the server exiting on its own. Either way we exit; the docker restart
     # policy is the orchestrator that brings the container back.
     while true; do
-        if [ -f "$reset_file" ] && reset_is_safe "$data_dir"; then
+        if [ -f "$reset_file" ] && authorization=$(reset_is_safe "$data_dir"); then
             log "reset requested; stopping server JVM"
             kill -TERM "$server_pid" 2>/dev/null || true
             # Allow up to 30 seconds for a clean stop, then force a hung JVM down.
@@ -196,7 +215,7 @@ run_server() {
                 kill -KILL "$server_pid" 2>/dev/null || true
             fi
             wait "$server_pid" 2>/dev/null || true
-            complete_world_reset "$data_dir"
+            complete_world_reset "$data_dir" "$authorization"
             log "world wiped; exiting for restart"
             exit 0
         elif [ -f "$reset_file" ]; then

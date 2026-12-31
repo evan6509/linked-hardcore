@@ -205,4 +205,14 @@ class CompanionTest {
         ticks(20);
         assertEquals(2, frames.size());
     }
+
+    @Test void sharedV4Corpus() throws Exception {
+        for (String line : java.nio.file.Files.readAllLines(java.nio.file.Path.of("../docs/v4-frames.txt"))) {
+            String[] fields = line.split(" ");
+            if (!fields[0].equals("backend")) continue;
+            byte[] frame = java.util.HexFormat.of().parseHex(fields[2]);
+            assertEquals(Boolean.parseBoolean(fields[1]), Wire.decode(frame) != null, line);
+        }
+    }
+
 }

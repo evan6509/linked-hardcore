@@ -12,7 +12,7 @@ import java.nio.file.StandardCopyOption;
 
 /** Keeps the timer outside resettable backend worlds. */
 public final class RunTimerStore {
-    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+    private static final Gson GSON = new GsonBuilder().setStrictness(com.google.gson.Strictness.STRICT).setPrettyPrinting().create();
     private final Path file;
     private final Logger logger;
 
@@ -21,18 +21,30 @@ public final class RunTimerStore {
         this.logger = logger;
     }
 
-    public void loadInto(RunTimerState state) {
-        if (!Files.isRegularFile(file)) {
+    private boolean blocked;
+
+    public synchronized void loadInto(RunTimerState state) {
+        blocked = true;
+        if (Files.notExists(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            blocked = false;
             return;
         }
         try {
-            state.restore(GSON.fromJson(Files.readString(file), RunTimerState.Snapshot.class));
+            if (!Files.isRegularFile(file)) throw new IOException("Not a regular file");
+            var json = GSON.fromJson(Files.readString(file), com.google.gson.JsonObject.class);
+            var snapshot = GSON.fromJson(json, RunTimerState.Snapshot.class);
+            if (snapshot == null || !GSON.toJsonTree(snapshot).equals(json)
+                    || (snapshot.runId() != null && snapshot.runId().isBlank()))
+                throw new IOException("Invalid timer schema");
+            state.restore(snapshot);
+            blocked = false;
         } catch (Exception e) {
-            logger.warn("[linkedhardcore] Could not load run timer from {}: {}", file, e.toString());
+            throw new IllegalStateException("Cannot restore history. Preserve and repair " + file, e);
         }
     }
 
     public synchronized void save(RunTimerState.Snapshot snapshot) {
+        if (blocked) throw new IllegalStateException("History not restored: " + file);
         try {
             if (file.getParent() != null) {
                 Files.createDirectories(file.getParent());

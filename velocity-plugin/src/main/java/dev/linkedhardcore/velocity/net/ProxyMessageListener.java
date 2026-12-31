@@ -58,8 +58,10 @@ public final class ProxyMessageListener {
                 return;
             }
             transferHandler.onPlayerDied(source, msg.playerUuid(), msg.generationId());
-        } else if (msg.isTransferReady()) {
-            transferHandler.onTransferReady(source);
+        } else if (msg.opcode() == Protocol.OP_DRAGON_VICTORY) {
+            transferHandler.onDragonVictory(source, msg.playerUuid(), msg.generationId());
+        } else if (msg.opcode() == Protocol.OP_SCOPED_READY) {
+            transferHandler.onTransferReady(source, msg.playerUuid());
         } else if (msg.isResetComplete()) {
             transferHandler.onResetComplete(msg.serverId());
         } else {

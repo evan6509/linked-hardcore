@@ -102,7 +102,45 @@ class GameTest {
         assertEquals(GameMode.SURVIVAL, a.mode);
         assertEquals(GameMode.ADVENTURE, b.mode);
         verify(b.player).saveData();
-        assertTrue(new Journal(dir, "").run().restore().isEmpty());
+        var restored = new Journal(dir, "");
+        assertTrue(restored.run().restore().isEmpty());
+        assertEquals(0, restored.restorationCount());
+    }
+
+    @Test void stopDuringModeMutationImmediatelyReconcilesOnOwner() throws Exception {
+        Game game = open("");
+        var user = new User(GameMode.CREATIVE);
+        user.join(game);
+        game.command("start", null);
+        game.death(user.id, user.player);
+        doAnswer(call -> {
+            GameMode requested = call.getArgument(0);
+            if (requested == GameMode.SPECTATOR) {
+                java.util.concurrent.CompletableFuture.runAsync(() -> game.command("stop", null))
+                    .get(3, java.util.concurrent.TimeUnit.SECONDS);
+            }
+            user.mode = requested;
+            return null;
+        }).when(user.player).setGameMode(any());
+        game.tick();
+        assertEquals(GameMode.CREATIVE, user.mode);
+        verify(user.player).saveData();
+        assertEquals(0, new Journal(dir, "").restorationCount());
+    }
+
+    @Test void manyOfflineRestoresDoNotRewriteRunOrLosePriorModes() throws Exception {
+        Journal journal = new Journal(dir, "");
+        journal.save(journal.run().change(Journal.Phase.ENDED, UUID.randomUUID()));
+        String run = Files.readString(dir.resolve("life.json"));
+        for (int i = 0; i < 512; i++) journal.remember(new UUID(1, i), GameMode.ADVENTURE);
+        assertEquals(run, Files.readString(dir.resolve("life.json")));
+        journal = new Journal(dir, "");
+        assertEquals(512, journal.restorationCount());
+        for (int i = 0; i < 512; i++) {
+            assertEquals(GameMode.ADVENTURE, journal.restoration(new UUID(1, i)));
+            journal.remember(new UUID(1, i), null);
+        }
+        assertEquals(0, new Journal(dir, "").restorationCount());
     }
 
     @Test void replacementSessionRejectsOldEventsAndStandaloneIgnoresMessages() throws IOException {
@@ -206,4 +244,17 @@ class GameTest {
         assertTrue(Files.readString(dir.resolve("life.json")).contains("PENDING"));
         assertThrows(IOException.class, () -> open("a"));
     }
+
+    @Test void existingStandaloneRestoreMapMigratesAndReplaysAfterInterruption() throws Exception {
+        UUID id = UUID.randomUUID();
+        var journal = new Journal(dir, "");
+        journal.save(new Journal.Run(1, "", "", Journal.Phase.IDLE, null, java.util.Map.of(id, GameMode.CREATIVE)));
+        journal.remember(id, GameMode.CREATIVE);
+        var migrated = new Journal(dir, "");
+        assertEquals(GameMode.CREATIVE, migrated.restoration(id));
+        assertTrue(migrated.run().restore().isEmpty());
+        migrated.remember(id, null);
+        assertEquals(0, new Journal(dir, "").restorationCount());
+    }
+
 }

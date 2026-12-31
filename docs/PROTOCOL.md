@@ -41,7 +41,10 @@ proxy does not fire `PluginMessageEvent` for it.
 | UUID   | 16 raw bytes, big-endian: 8-byte most-significant half then 8-byte least-significant half |
 | string | Minecraft varint (7 bits/byte, high bit = continuation) length, then UTF-8 bytes |
 
-All integers are big-endian.
+Fixed-width integers are big-endian. Use canonical nonnegative VarInts, strict
+UTF-8, nonblank strings and exact frame lengths. Duplicate counter UUIDs are
+invalid. The shared examples in `v4-frames.txt` exercise all three readers.
+Legacy unscoped PREPARE (0x02) and READY (0x05) have no gameplay effect.
 
 ## Messages
 
@@ -71,13 +74,14 @@ Proxy behaviour for **world-scoped** deaths (`TransferHandler#onPlayerDied`):
    destination, waits for every connection to succeed, and verifies every source is empty.
 5. Only then flags every vacated source for reset.
 
-### `PREPARE_TRANSFER` — opcode `0x02` (proxy → mod)
+### `PREPARE_TRANSFER` — opcode `0x0d` (proxy → mod)
 
 Tells the Fabric mod to spectate everyone on this server and start the on-screen
 transfer countdown.
 
 ```
-byte[1]   opcode = 0x02
+byte[1]   opcode = 0x0d
+byte[16]  countdown UUID
 ```
 
 The mod sets every online player to spectator and shows a countdown in the action
@@ -144,17 +148,38 @@ generation still current on the receiving backend, removes a durable event.
 Removal itself is atomic and precedes forgetting it. A legacy `ACK` cannot clear
 a world-scoped event; an ACK for a retired generation cannot clear anything.
 
-### `TRANSFER_READY` — opcode `0x05` (mod → proxy)
+### Dragon victory and completion ACK
+
+The optional companion API `LinkedHardcoreMod.prepareRunCompletion(UUID player, String reason)`
+accepts `dragon_victory` on the server thread. It returns the current generation
+after atomic persistence to `config/linkedhardcore/death-outbox.json` and throws
+on failure. The first committed death or victory owns this generation. Later
+hooks cannot change its type or owner, including after ACK and restart.
+Fabric closes play locally before delivery and spectates players on the next tick.
+A matching ACK stops retrying but retains the end marker for late joins. The backend sends
+`0x0b` followed by the UUID and generation string, retrying over an available
+carrier until the matching `0x0c` ACK with the same fields arrives. The durable
+acknowledgement prevents duplicate preparation in that generation. The proxy
+checkpoints the handoff before ACK and leaves death counters untouched.
+
+### `TRANSFER_READY` — opcode `0x0e` (mod → proxy)
 
 Sent when the on-screen countdown finishes; signals the proxy to transfer everyone
 now.
 
 ```
-byte[1]   opcode = 0x05
+byte[1]   opcode = 0x0e
+byte[16]  countdown UUID
 ```
 
-Proxy behaviour (`TransferHandler#onTransferReady`): transfers every player on the
-proxy to the chosen destination, then resets only the sources that are confirmed empty.
+While players remain connected, polling repeats preparation with the same
+UUID at intervals of at least five seconds. A duplicate keeps the countdown
+deadline or resends readiness if finished. Retargeting or restarting creates
+a fresh token. The proxy ignores mismatched tokens and unscoped legacy readiness.
+
+Each occupied source must respond for the current token. The proxy transfers
+the enrolled cohort after all approvals and retires verified empty sources only
+after all connection requests succeed.
 
 ### `WAIT_FOR_SERVER` — opcode `0x06` (proxy → mod)
 
@@ -169,8 +194,9 @@ byte[1]   opcode = 0x06
 ### `DEATH_COUNTERS` — opcode `0x07` (proxy → mod)
 
 Broadcast after an accepted death and sent when a player joins a backend. The proxy
-persists these totals outside resettable world directories; the Fabric mod renders
-the snapshot in the sidebar.
+persists the full history and sends a ranked subset of up to 128 records,
+including up to 112 online victims per backend. The command pages the full list.
+Fabric uses UUID-based holders with separate player labels.
 
 ```
 byte[1]   opcode = 0x07
@@ -208,16 +234,27 @@ channel — a misconfigured channel fails silently. To avoid a silent black hole
 
 - Before sending, the mod atomically commits the deceased UUID and generation to
   `config/linkedhardcore/death-outbox.json`, outside resettable worlds. Schema 1
-  records `protocolVersion: 3`, `serverId`, and a `deaths` list of
+  records `protocolVersion: 4`, `serverId`, and a `deaths` list of
   `{playerUuid, generationId}`. The event identity is `(backend, generation, player)`;
   encoding it again produces exactly the same `0x09` bytes. A world generation has
   one linked-run termination, so repeated reports for a player in that world are
   the same event, rather than separate deaths to count.
 - `LinkedHardcoreMod.preparePlayerDeath(UUID)` is the companion API. It returns the
   committed generation without sending. Manhunt calls it **before** saving its
-  completed runner and transfer latch, in either death-listener order. The normal
-  sender uses the same idempotent preparation, including ordinary non-Manhunt deaths.
-- The outbox is validated on construction and read as the authoritative queue.
+  completed runner and transfer latch, in either death-listener order. If a
+  companion death or victory write fails, the call throws without triggering
+  spectator mode or automatic replay. The caller decides whether to retry.
+  A successful proposal closes play locally before network delivery.
+- An ordinary Fabric AFTER_DEATH event has already happened. The first such
+  death closes play immediately. If its write fails, Fabric retains the victim
+  in memory and retries once per second, sending only after the journal commits.
+  Repair storage before restarting. A crash during the outage can lose the
+  uncommitted event and requires manual reconciliation.
+- The outbox is validated on construction. Its `terminal` field stores the event,
+  victory flag and ACK flag. A single writer updates its cached event after atomic
+  commits. Restart to reload. Legacy `run-completion.json` is imported for the
+  matching generation, retaining the old victory-first replay order if both old
+  journals contain reports. Preserve both files and reconcile ambiguous upgrades.
   A fresh messenger after JVM restart immediately retries pending current-generation
   reports over a current player connection. The deceased player's replacement is
   preferred, but any connected player on that backend may carry the original frame.
@@ -271,7 +308,6 @@ Opcodes are stable and must never be reused for a different message. If the
 protocol changes incompatibly, bump a `PROTOCOL_VERSION` constant on both sides
 and document it here.
 
-`PROTOCOL_VERSION` is now 3 on both sides: durable outbox/ACK semantics and refusal
-of unsafe unscoped reports. No opcode was reused or added; `0x09`/`0x0a` keep the
-v2 byte layout. The local outbox schema starts at 1. The companion preparation
-API and Manhunt's generation proof must be installed together as described above.
+`PROTOCOL_VERSION` is 4. Upgrade both ends together for scoped countdowns
+and dragon victories. The death journal still accepts version 3 records.
+The `0x09` and `0x0a` death frames are unchanged.

@@ -6,6 +6,24 @@ import unittest
 
 
 class BuildPrerequisitesTest(unittest.TestCase):
+    def test_plugin_is_a_build_gate_and_release_uses_tested_jar(self):
+        import yaml
+        workflow = Path(__file__).resolve().parents[2] / ".github/workflows/build.yml"
+        jobs = yaml.safe_load(workflow.read_text())["jobs"]
+        plugin = jobs["server-plugin"]
+        self.assertNotIn("if", plugin)
+        self.assertTrue(any("-p server-plugin" in step.get("run", "") for step in plugin["steps"]))
+        self.assertIn("server-plugin", jobs["downloads"]["needs"])
+        for name in ("downloads", "release"):
+            self.assertIn("refs/heads/main", jobs[name]["if"])
+            self.assertIn("github.event_name == 'push'", jobs[name]["if"])
+        upload = next(step["with"] for step in plugin["steps"]
+                      if step.get("with", {}).get("name") == "linked-hardcore-server")
+        self.assertTrue(upload["path"].endswith("*.jar"))
+        self.assertTrue(any(step.get("with", {}).get("name") == upload["name"]
+                            and step["with"]["path"] == "server-plugin/build/libs"
+                            for step in jobs["downloads"]["steps"]))
+
     def test_reset_executor_dependency_is_installed_before_gradle_tests(self):
         dockerfile = (Path(__file__).resolve().parents[2] / "Dockerfile").read_text()
         instructions = dockerfile.replace("\\\n", " ").splitlines()

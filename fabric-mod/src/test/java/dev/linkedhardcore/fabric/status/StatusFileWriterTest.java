@@ -72,6 +72,36 @@ class StatusFileWriterTest {
         assertEquals(3, status().get("playerCount").getAsInt());
     }
 
+    @Test
+    void acknowledgesOnlyAnEmptyMatchingBootWorldAndRun() throws Exception {
+        var writer = new StatusFileWriter("a", directory);
+        writer.write(() -> 0);
+        var request = dev.linkedhardcore.velocity.reset.ResetRequest.create("a", writer.generationId(),
+            status().get("bootId").getAsString(), "run-a");
+        String json = new com.google.gson.Gson().toJson(request);
+        Files.writeString(directory.resolve("reset.request.json"), json);
+        Files.writeString(directory.resolve("reset.pending.json"), json);
+        var assignment = new JsonObject();
+        assignment.addProperty("generationId", writer.generationId());
+        assignment.addProperty("runId", "wrong-run");
+        Files.writeString(directory.resolve("modifier.json"), assignment.toString());
+        writer.write(() -> 0);
+        assertFalse(status().has("acknowledgedRunId"));
+        Files.writeString(directory.resolve("admitted-modifier.json"), assignment.toString());
+        assignment.addProperty("runId", "run-a");
+        Files.writeString(directory.resolve("modifier.json"), assignment.toString());
+        writer.write(() -> 0);
+        assertFalse(status().has("acknowledgedRunId"));
+        Files.writeString(directory.resolve("admitted-modifier.json"), assignment.toString());
+        writer.write(() -> 1);
+        assertFalse(status().has("acknowledgedRunId"));
+        writer.write(() -> 0);
+        assertEquals("run-a", status().get("acknowledgedRunId").getAsString());
+        assertEquals(request.requestId(), status().get("acknowledgedResetId").getAsString());
+        new StatusFileWriter("a", directory).write(() -> 0);
+        assertFalse(status().has("acknowledgedRunId"));
+    }
+
     private JsonObject status() throws Exception {
         return JsonParser.parseString(Files.readString(directory.resolve("status.json"))).getAsJsonObject();
     }
@@ -80,4 +110,27 @@ class StatusFileWriterTest {
         Files.writeString(directory.resolve("world-generation.json"),
             "{\"schemaVersion\":2,\"serverId\":\"a\",\"generationId\":\"new-world\",\"used\":false}");
     }
+
+    @Test void placeholderAndStringFlagsNeverProduceFreshEvidence() throws Exception {
+        assertThrows(IllegalArgumentException.class, () -> new StatusFileWriter("change-me", directory));
+        assertFalse(Files.exists(directory.resolve("world-generation.json")));
+        preparedWorld();
+        Path path = directory.resolve("world-generation.json");
+        String bad = Files.readString(path).replace("false", "\"invalid\"");
+        Files.writeString(path, bad);
+        assertThrows(IllegalStateException.class, () -> new StatusFileWriter("a", directory).generationId());
+        assertEquals(bad, Files.readString(path));
+    }
+
+    @Test void unchangedHeartbeatsDoNotReplaceWorldMetadata() throws Exception {
+        preparedWorld();
+        var writer = new StatusFileWriter("a", directory);
+        writer.markWorldUsed();
+        Path path = directory.resolve("world-generation.json");
+        var marker = java.nio.file.attribute.FileTime.fromMillis(1000);
+        Files.setLastModifiedTime(path, marker);
+        for (int i = 0; i < 20; i++) writer.write(() -> 0);
+        assertEquals(marker, Files.getLastModifiedTime(path));
+    }
+
 }

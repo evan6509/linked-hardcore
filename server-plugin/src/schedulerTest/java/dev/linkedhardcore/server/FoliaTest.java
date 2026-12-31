@@ -126,6 +126,7 @@ class FoliaTest {
         b.tick();
         assertEquals(GameMode.SURVIVAL, a.mode);
         assertTrue(journal.run().restore().isEmpty());
+        assertEquals(0, journal.restorationCount());
     }
 
     @Test void retirementBeforeAndAfterSubmissionDoesNotEvictReplacement() throws Exception {

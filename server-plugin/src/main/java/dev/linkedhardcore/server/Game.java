@@ -34,6 +34,7 @@ final class Game {
     private final Journal journal;
     private final int countdownTicks;
     private final Map<UUID, Session> online = new HashMap<>();
+    private long revision;
     private long tick;
     private long nextDeath;
     private long nextReady;
@@ -109,6 +110,7 @@ final class Game {
     private void commit(Journal.Run run) {
         try {
             journal.save(run);
+            revision++;
             changed = true;
         } catch (IOException error) {
             lock(error);
@@ -209,7 +211,10 @@ final class Game {
             sessions = List.copyOf(online.values());
         }
         for (var session : sessions) {
-            if (!session.queued.compareAndSet(false, true)) continue;
+            if (!session.queued.compareAndSet(false, true)) {
+                synchronized (this) { changed = true; }
+                continue;
+            }
             platform.dispatch(session.player, () -> {
                 try {
                     if (!current(session) || !platform.owns(session.player) || !session.player.isOnline()) return;
@@ -225,7 +230,29 @@ final class Game {
 
     private synchronized boolean current(Session s) { return online.get(s.id) == s && !closed; }
 
+    private void remember(UUID id, GameMode mode) {
+        try {
+            journal.remember(id, mode);
+        } catch (IOException error) {
+            lock(error);
+        }
+    }
+
     private void reconcile(Session session, boolean allowMessages) {
+        // Commands may commit on another region while Bukkit applies the mode.
+        // Re-read the decision on this owner before releasing its queue slot.
+        while (current(session)) {
+            long before;
+            synchronized (this) { before = revision; }
+            applyDecision(session, allowMessages);
+            synchronized (this) {
+                if (before == revision || locked || !current(session)) return;
+            }
+            if (!platform.owns(session.player) || !session.player.isOnline()) return;
+        }
+    }
+
+    private void applyDecision(Session session, boolean allowMessages) {
         Player player = session.player;
         if (locked()) {
             player.kickPlayer(LOCKED);
@@ -244,13 +271,15 @@ final class Game {
         GameMode restore;
         boolean spectate;
         String message;
+        long decision;
         synchronized (this) {
             if (!current(session) || locked) return;
             var run = journal.run();
-            restore = run.restore().get(session.id);
+            decision = revision;
+            restore = journal.restoration(session.id);
             spectate = run.ended();
             if (spectate && !journal.backend() && restore == null && mode != GameMode.SPECTATOR) {
-                commit(run.remember(session.id, mode));
+                remember(session.id, mode);
                 if (locked) return;
             }
             message = spectate ? phaseMessage() : "";
@@ -260,6 +289,7 @@ final class Game {
             if (mode != GameMode.SPECTATOR) player.setGameMode(GameMode.SPECTATOR);
             boolean confirmed = player.getGameMode() == GameMode.SPECTATOR;
             synchronized (this) {
+                if (decision != revision || !current(session)) return;
                 session.spectator = confirmed;
             }
             if (carrier) sendIfDue(session);
@@ -272,7 +302,7 @@ final class Game {
             if (player.getGameMode() == GameMode.SPECTATOR) return;
             player.saveData();
             synchronized (this) {
-                if (current(session) && !ended()) commit(journal.run().remember(session.id, null));
+                if (current(session) && decision == revision && !ended()) remember(session.id, null);
             }
         } else if (journal.backend() && session.arrival && mode == GameMode.SPECTATOR) {
             player.setGameMode(GameMode.SURVIVAL);

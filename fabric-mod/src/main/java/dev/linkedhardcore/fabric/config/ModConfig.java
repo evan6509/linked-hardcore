@@ -35,6 +35,8 @@ public final class ModConfig {
     public static final Path CONFIG_FILE = CONFIG_DIR.resolve("config.json");
 
     private final String serverId;
+    private boolean sidebar = true;
+    public boolean sidebar() { return sidebar; }
     private final int ackTimeoutSeconds;
     private final int transferCountdownSeconds;
 
@@ -61,7 +63,7 @@ public final class ModConfig {
     public static ModConfig load() {
         if (!Files.isRegularFile(CONFIG_FILE)) {
             writeDefaultConfig();
-            return new ModConfig("change-me", 10, 5);
+            throw new IllegalStateException("Set serverId before starting " + CONFIG_FILE);
         }
         try (Reader reader = Files.newBufferedReader(CONFIG_FILE)) {
             JsonConfig raw = GSON.fromJson(reader, JsonConfig.class);
@@ -71,11 +73,13 @@ public final class ModConfig {
             String serverId = raw.serverId != null ? raw.serverId : "change-me";
             int ackTimeout = raw.ackTimeoutSeconds != null ? raw.ackTimeoutSeconds : 10;
             int countdown = raw.transferCountdownSeconds != null ? raw.transferCountdownSeconds : 5;
-            if (serverId.isBlank() || ackTimeout <= 0 || countdown < 0) {
+            if (serverId.isBlank() || "change-me".equals(serverId.trim()) || ackTimeout <= 0 || countdown < 0) {
                 throw new IllegalStateException("serverId must be non-blank, ackTimeoutSeconds must be positive, "
                     + "and transferCountdownSeconds cannot be negative");
             }
-            return new ModConfig(serverId, ackTimeout, countdown);
+            ModConfig config = new ModConfig(serverId, ackTimeout, countdown);
+            config.sidebar = !Boolean.FALSE.equals(raw.sidebar);
+            return config;
         } catch (IOException | JsonParseException e) {
             throw new IllegalStateException("Malformed mod config " + CONFIG_FILE + ": " + e.getMessage(), e);
         }
@@ -84,12 +88,12 @@ public final class ModConfig {
     private static void writeDefaultConfig() {
         try {
             Files.createDirectories(CONFIG_DIR);
-            Files.writeString(CONFIG_FILE, GSON.toJson(new JsonConfig("change-me", 10, 5)), StandardCharsets.UTF_8);
+            Files.writeString(CONFIG_FILE, GSON.toJson(new JsonConfig("change-me", 10, 5, true)), StandardCharsets.UTF_8);
         } catch (IOException e) {
             throw new IllegalStateException("Could not create mod config " + CONFIG_FILE + ": " + e.getMessage(), e);
         }
     }
 
-    private record JsonConfig(String serverId, Integer ackTimeoutSeconds, Integer transferCountdownSeconds) {
+    private record JsonConfig(String serverId, Integer ackTimeoutSeconds, Integer transferCountdownSeconds, Boolean sidebar) {
     }
 }

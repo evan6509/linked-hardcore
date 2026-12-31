@@ -16,7 +16,7 @@ import java.util.List;
 /** Persists the proxy death totals outside backend world directories. */
 public final class DeathCounterStore {
     private static final Type RECORD_LIST = new TypeToken<List<DeathCounterState.DeathRecord>>() {}.getType();
-    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+    private static final Gson GSON = new GsonBuilder().setStrictness(com.google.gson.Strictness.STRICT).setPrettyPrinting().create();
 
     private final Path file;
     private final Logger logger;
@@ -26,22 +26,35 @@ public final class DeathCounterStore {
         this.logger = logger;
     }
 
-    public void loadInto(DeathCounterState state) {
-        if (!Files.isRegularFile(file)) {
+    private boolean blocked;
+
+    public synchronized void loadInto(DeathCounterState state) {
+        blocked = true;
+        if (Files.notExists(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            blocked = false;
             return;
         }
         try {
-            List<DeathCounterState.DeathRecord> records = GSON.fromJson(Files.readString(file), RECORD_LIST);
-            if (records != null) {
-                records.forEach(state::restore);
+            if (!Files.isRegularFile(file)) throw new IOException("Not a regular file");
+            var json = GSON.fromJson(Files.readString(file), com.google.gson.JsonArray.class);
+            List<DeathCounterState.DeathRecord> records = GSON.fromJson(json, RECORD_LIST);
+            if (records == null || !GSON.toJsonTree(records, RECORD_LIST).equals(json))
+                throw new IOException("Invalid counter schema");
+            var seen = new java.util.HashSet<java.util.UUID>();
+            for (var row : records) {
+                if (row == null || row.playerUuid() == null || !seen.add(row.playerUuid())
+                        || row.playerName() == null || row.playerName().isBlank() || row.playerName().length() > 32767
+                        || row.deaths() < 0) throw new IOException("Invalid or duplicate counter");
             }
-            logger.info("[linkedhardcore] Loaded {} death-counter record(s) from {}", records == null ? 0 : records.size(), file);
+            records.forEach(state::restore);
+            blocked = false;
         } catch (Exception e) {
-            logger.warn("[linkedhardcore] Could not load death counters from {}: {}", file, e.toString());
+            throw new IllegalStateException("Cannot restore history. Preserve and repair " + file, e);
         }
     }
 
     public synchronized void save(DeathCounterState state) {
+        if (blocked) throw new IllegalStateException("History not restored: " + file);
         try {
             Path parent = file.getParent();
             if (parent != null) {

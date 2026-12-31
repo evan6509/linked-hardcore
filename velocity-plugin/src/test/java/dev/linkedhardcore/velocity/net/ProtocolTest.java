@@ -86,4 +86,14 @@ class ProtocolTest {
         assertFalse(Protocol.decodeInbound(new byte[0]).isPresent());
         assertFalse(Protocol.decodeInbound(new byte[] {Protocol.OP_PLAYER_DIED}).isPresent());
     }
+
+    @Test void sharedV4Corpus() throws Exception {
+        for (String line : java.nio.file.Files.readAllLines(java.nio.file.Path.of("../docs/v4-frames.txt"))) {
+            String[] fields = line.split(" ");
+            if (!fields[0].equals("proxy")) continue;
+            byte[] frame = java.util.HexFormat.of().parseHex(fields[2]);
+            assertEquals(Boolean.parseBoolean(fields[1]), Protocol.decodeInbound(frame).isPresent(), line);
+        }
+    }
+
 }

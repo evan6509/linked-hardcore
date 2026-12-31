@@ -20,6 +20,10 @@ validation (see [verification status](#verification-status)).
   countdown, respawn-on-arrival, status file reporting. Installed identically on
   both servers.
 
+Use `/lh status <page>` for the full ranking in pages of 20. The backend receives
+up to 128 rows, reserving space for up to 112 connected players with totals.
+The Fabric sidebar uses UUIDs for identity, leaves other objectives alone and
+can be disabled by setting `"sidebar": false` in the backend config.
 The in-game death-counter sidebar also shows **Run: HH:MM:SS** for the shared
 current run. It starts when the first player joins a configured backend, pauses
 while everyone is offline, and resumes on reconnect. An accepted death freezes
@@ -32,7 +36,7 @@ resettable worlds. Ordinary server/proxy restarts preserve the elapsed time and
 exclude downtime; active play is checkpointed every second. Backend death reports
 are saved in `config/linkedhardcore/death-outbox.json`
 before send and recover after a JVM restart, waiting for a connected carrier when
-necessary. Matching world-scoped ACKs clear them; retries do not recount an accepted
+necessary. Matching ACKs stop replay while keeping the run ended. Retries do not recount an accepted
 death. Upgrade the proxy and every backend together; unscoped legacy reports are
 refused. See the [durability and upgrade contract](docs/PROTOCOL.md#failure-model-and-upgrade).
 Pending death transfers are checkpointed with their world identities and recover after a proxy restart.
@@ -45,6 +49,52 @@ See `docs/LIFECYCLE_RECOVERY.md` for transfer recovery and container-state migra
 `docs/ARCHITECTURE.md` for the full picture, `docs/PROTOCOL.md` for the wire
 protocol, and `docs/RESET_CONTRACT.md` for the reset-agent contract.
 
+## Installing and selecting modifiers
+
+Install **Manhunt, Shared Vitals and Death Swap together** in each Fabric
+backend's persistent `mods/` directory, including standbys. Compose uses
+`/lh/server-<id>/mods/`. Use selector-aware builds of all four mods and matching
+Minecraft and Fabric API versions everywhere. Keep the Linked Hardcore Velocity
+plugin and reset executor as the only controllers. Disable the modifiers' own
+network modes, proxies and reset services.
+
+Use Java 25 on every backend. Shared Vitals raises the minimum Fabric Loader
+version for the full set on Minecraft 26.3.
+
+| Minecraft | Minimum Loader with all three modifiers | Fabric API |
+| --- | --- | --- |
+| 26.2 | 0.19.3 | `0.156.0+26.2` |
+| 26.3 | **0.19.5** | `0.165.0+26.3` |
+
+Before upgrading, finish pending transfers and resets, stop the stack and back
+up worlds, backend configuration and proxy state. Update the proxy, all backend
+JARs and the executor together. Start with an unused destination available.
+
+Run these commands from the Velocity console (omit the slash) or as a player
+granted the **Velocity** permission `linkedhardcore.modifier`. Backend operator
+status alone does not grant that permission.
+
+| Command | Effect |
+| --- | --- |
+| `/linkedhardcore modifier status` | Show the current selection and the choice for fresh runs. |
+| `/linkedhardcore modifier manhunt` | Hunters respawn. Runner death counts once. Dragon victory ends the run without a death. |
+| `/linkedhardcore modifier sharedvitals` | Share health and hunger. The first real death ends the run. |
+| `/linkedhardcore modifier deathswap` | Run timed swaps with Linked Hardcore handling the first death and world reset. |
+| `/linkedhardcore modifier none` | Play ordinary Linked Hardcore. |
+
+Manhunt owns runner detection. Its companion must call `preparePlayerDeath`
+for the runner and handle hunter respawns. The generic death hook defers while
+Manhunt is active. An absent mod blocks that selection. A legacy build without
+the companion hook cannot report runner deaths and must be upgraded.
+
+Before the first login, select the mode for the first fresh world. With multiple
+modifiers installed the default is **none**. A sole installed modifier is selected
+automatically. Once routing starts, changes apply at the next fresh handoff.
+The choice repeats across rotations until changed. Reconnecting or restarting
+keeps the existing run's selection. The proxy skips standbys missing the selected
+modifier. Check `/linkedhardcore status` and verify two consecutive handoffs on
+a disposable stack before using player worlds.
+
 ## Version matrix
 
 Development-branch build pins (not a published release or a compatibility claim
@@ -53,7 +103,7 @@ for other Minecraft targets):
 | Component          | Version |
 |--------------------|---------|
 | Minecraft          | 26.2 (default), 26.3 (selectable) |
-| Fabric Loader      | 0.19.3 |
+| Fabric Loader      | 0.19.3 core build pin. Use 0.19.5+ with Shared Vitals on 26.3. |
 | Fabric Loom        | 1.17-SNAPSHOT (1.17 line) |
 | Fabric API         | 0.156.0+26.2 / 0.165.0+26.3 respectively |
 | Java               | 25 (repository compile/runtime target) |
@@ -72,12 +122,10 @@ mappings artifact — Loom auto-detects this. Do not add a `mappings` block.
 
 ## Releases and verification
 
-As checked on **2026-10-24**, this repository has no published GitHub Releases.
-The build workflow now checks both Minecraft targets and uploads build/test
-artifacts on pushes and pull requests. It does not publish releases, and a local
-successful build is not evidence that GitHub Actions has run. Build the current
-`codex/development` branch locally using the commands below. Version `0.1.0` in
-artifact names is the project build version, not evidence of a published release.
+The build workflow checks both Minecraft targets and the independent server
+plugin on pushes and pull requests. A successful push to main stages those
+tested JARs with checksums and publishes the commit-specific GitHub release.
+Local builds do not publish anything.
 Changes reach `main` through review of a `codex/development` pull request.
 
 ### Verification status
@@ -101,6 +149,8 @@ shell reset executor on disposable fixtures, so `jq` is required for tests too.
 ./gradlew --no-daemon --max-workers=1 build
 # 26.3; selects Fabric API 0.165.0+26.3 automatically:
 ./gradlew --no-daemon --max-workers=1 -Pminecraft_version=26.3 build
+# Standalone and companion plugin checks:
+./gradlew -p server-plugin --no-daemon --max-workers=1 build
 # Build and verify installable JAR metadata and nested FabricProxy-Lite:
 bash scripts/package_target.sh 26.2
 bash scripts/package_target.sh 26.3
@@ -134,24 +184,36 @@ Outputs:
 
 ### 1. Install the mod (server A AND server B)
 
+Before the first launch, create the backend directories **from the repository root**
+with Bash and jq. Use paths that do not exist yet.
+
+```sh
+bash scripts/provision_backend.sh fresh /srv/server-a a
+bash scripts/provision_backend.sh fresh /srv/server-b b
+```
+
+For a stopped existing world missing metadata or bound to the old placeholder,
+back up the full installation and run
+`bash scripts/provision_backend.sh used /srv/server-a a` with the correct path and ID.
+This preserves a used generation and never marks it fresh. Resolve outstanding
+transfers and mismatched journals before migration. Keep the desired countdown
+in `TRANSFER_COUNTDOWN_SECONDS` (default 5) or edit the generated config before launch.
+An existing installation needs a separately provisioned fresh standby.
+
 For **each** backend server, in its own directory:
 
-1. Set up a Fabric server for MC 26.2 or 26.3 (build pin: loader 0.19.3), Java 25.
+1. Set up each Fabric server with Java 25 and Loader 0.19.3 or newer.
+   For 26.3 with Shared Vitals, including the full modifier set, use **0.19.5 or newer**.
 2. Install the matching Fabric API in `mods/`: `0.156.0+26.2` with
    `fabric-mod-0.1.0.jar` for 26.2, or `0.165.0+26.3` with
    `fabric-mod-mc26.3-0.1.0.jar` for 26.3. Only FabricProxy-Lite is bundled inside
    the Linked Hardcore jar; it needs no separate install. Fabric API is not bundled.
-3. Set `online-mode=false` in `server.properties`.
-4. Launch once. It will generate:
-   - `config/FabricProxy-Lite.toml`
-   - `config/linkedhardcore/config.json`
-5. **Set the forwarding secret** on every backend: put the same value in
-   `config/FabricProxy-Lite.toml`'s `secret` and the proxy's `forwarding.secret`
-   file (see below).
-6. Edit `config/linkedhardcore/config.json`: set `serverId` (`"a"` on A, `"b"` on
-   B) and `transferCountdownSeconds` (how long the on-screen countdown runs before
-   everyone is moved). All players are linked into one life pool — no groups to list.
-7. Restart the server. It writes `config/linkedhardcore/status.json`
+3. Set `online-mode=false` and `pause-when-empty-seconds=0` in `server.properties`.
+4. Set the forwarding secret in `config/FabricProxy-Lite.toml` or export
+   `FABRIC_PROXY_SECRET` before launch. Match the proxy's `forwarding.secret`.
+5. Verify the real `serverId` and countdown in `config/linkedhardcore/config.json`.
+   Missing configuration generates a template and stops before binding the world.
+6. Launch the server. It writes `config/linkedhardcore/status.json`
    on boot: unused prepared worlds are `ready`; existing used worlds remain `live`,
    including while empty. Set `pause-when-empty-seconds=0` in `server.properties`.
 
@@ -185,6 +247,7 @@ For **each** backend server, in its own directory:
    }
    ```
    > Add one entry per backend under `backendServers` (any number of servers).
+   > Each backend needs its own directory and an absolute path.
    > The `statusFile` path tells the plugin where each server's status file lives,
    > so it can poll for `ready` and write `reset.request.json` next to it. Adjust
    > for your directory layout. `statusPollSeconds` controls how often the proxy
@@ -200,7 +263,7 @@ For manual installations, supply an external executor implementing
 `docs/RESET_CONTRACT.md`. The Docker entrypoint ships an executor for the Compose
 layout; there is no standalone Sisyphus service. In
 summary: validate the reset request and the backend's fresh empty `resetting`
-heartbeat, stop the JVM, wipe the world/player-data directories, write the
+heartbeat including the run and request acknowledgement, stop the JVM, recheck the same authorization, wipe the world/player-data directories, write the
 request's new unused world identity, consume the request, then restart. Retain
 `reset.pending.json` until the proxy verifies the new boot and generation. See
 `docs/RESET_CONTRACT.md` for the complete schema-2 sequence.
@@ -215,8 +278,9 @@ Recommended ports (all on `127.0.0.1`):
 | Server A  | 25566 |
 | Server B  | 25567 |
 
-1. Build (`./gradlew --no-daemon --max-workers=1 build`), then make three directories:
-   `dev-proxy/`, `dev-a/`, `dev-b/`.
+1. Build (`./gradlew --no-daemon --max-workers=1 build`), create `dev-proxy/`
+   and provision each new backend with `bash scripts/provision_backend.sh fresh dev-a a`
+   and `bash scripts/provision_backend.sh fresh dev-b b`.
 2. **Proxy:** download Velocity 4.0.0, put it in `dev-proxy/velocity.jar`, drop
    `velocity-plugin-0.1.0.jar` into `dev-proxy/plugins/`, and create
    `dev-proxy/plugins/linkedhardcore/config.json` with
@@ -226,10 +290,8 @@ Recommended ports (all on `127.0.0.1`):
 3. **Servers:** install a Fabric server (MC 26.2) in `dev-a/` and another in
    `dev-b/`. Install Fabric API `0.156.0+26.2` and `fabric-mod-0.1.0.jar`
    into each `mods/`. Set
-   `online-mode=false` and the server ports (25566/25567). Launch once, set the
-   forwarding secret in each `config/FabricProxy-Lite.toml`, fill in
-   `config/linkedhardcore/config.json` (`serverId` a/b + `transferCountdownSeconds`),
-   restart.
+   `online-mode=false`, `pause-when-empty-seconds=0`, backend ports 25566/25567
+   and the forwarding secret as above before first launch.
 4. Connect to `127.0.0.1:25565`. Use `/linkedhardcore status` (or `/lh status`)
    on the proxy console / in-game to see server states and who's online.
 5. For iteration, follow the schema-2 executor sequence in
@@ -242,6 +304,12 @@ The repo ships a `Dockerfile` and `docker-compose.yml` that run the whole stack 
 one Velocity proxy plus two Fabric backends — with the reset loop handled by the
 container orchestrator. A **single image** runs either role; `MODE=proxy|server`
 decides at container start.
+
+The supplied image builds and copies the **26.2** core JAR and installs Loader
+0.19.3 and Fabric API `0.156.0+26.2`. Use the 26.2 modifier JARs in each
+backend's persistent `mods/` directory. For 26.3, follow the manual setup above
+with Loader 0.19.5+ for all three modifiers. Changing the Docker server install
+arguments alone would still package the 26.2 core JAR.
 
 ### Quickstart
 
@@ -290,8 +358,7 @@ unique reset request plus a durable expectation when a transferred source is
 empty. The executor waits for the matching empty heartbeat, stops the JVM, wipes
 its world/player-data directories, records the request's unused generation, and
 exits. Docker restarts the container; the proxy accepts only the matching new
-boot's fresh heartbeat. Used standby worlds are prepared when a death needs a
-new run. Ordinary restarts and logout preserve the current world.
+boot's fresh heartbeat. A used standby stays intact. Supply a fresh backend if no unused destination is available. Ordinary restarts and logout preserve the current world.
 
 Reconnects use `plugins/linkedhardcore/current-world.json` to resume the current
 run, including a pending handoff for an ended run. Proxy state now lives at

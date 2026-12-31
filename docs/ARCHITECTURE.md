@@ -40,25 +40,23 @@ agent, then becomes ready to receive the next transfer. Ping-pong forever.
 ### Velocity plugin (`velocity-plugin/`)
 
 - **Tracks backend lifecycle.** One `ServerStatus` per backend, with an explicit
-  state machine (below). `ServerLifecycleListener` marks a server `LIVE` when a
-  player connects and back to `READY` when its last player leaves (a `RESETTING`
-  server is never touched this way).
+  state machine (below). Joining consumes the generation. Logout leaves
+  a used world live and resumable.
 - **Holds the linked player pool.** All players share one life pool — there are
   no groups. The proxy transfers every connected player on a death.
 - **Listens on the messaging channel.** `ProxyMessageListener` handles
   `PLAYER_DIED`, `TRANSFER_READY`, and `RESET_COMPLETE` (see `PROTOCOL.md`).
 - **Routes transfers.** `TransferHandler`:
-  1. ACKs the death.
-  2. Picks the first `READY` backend (other than the source) as the destination.
-     If one exists, sends `PREPARE_TRANSFER`; otherwise sends `WAIT_FOR_SERVER`
-     and holds a pending transfer.
-  3. On `TRANSFER_READY`, transfers every player on the proxy to the chosen
-     destination via `createConnectionRequest(...).connect()`.
-  4. Marks the vacated server `RESETTING`.
-  5. Signals the external agent via `ResetSignaller`
-     (file impl: `reset.request.json`; a webhook impl is a noted alternative).
+  1. Checkpoints an eligible death or victory before ACK.
+  2. Chooses a verified unused destination, or sends WAIT and periodically retries.
+  3. Requires the current countdown token from every occupied source before
+     connecting the enrolled players. Failure or timeout closes admission and
+     disconnects destination arrivals.
+  4. Persists success and source cleanup only after all connections succeed
+     and all sources empty. A reset requires the individual source assignment
+     and the executor's matching world, run, boot and request checks.
 - **Death counters.** The proxy persists the authoritative per-player totals in
-  `death-counters.json`, broadcasts snapshots to backends, and the Fabric mod
+  `death-counters.json`, broadcasts bounded rankings to backends, and the Fabric mod
   renders them in a sidebar. World resets do not erase the totals.
 - **Current run timer.** The proxy measures shared play time with a monotonic
   clock, pauses when everyone is offline, and checkpoints `run-timer.json` every
@@ -87,23 +85,26 @@ agent, then becomes ready to receive the next transfer. Ping-pong forever.
 
 - **Death hook.** `PlayerDeathListener` subscribes
   `ServerLivingEntityEvents.AFTER_DEATH` (post-death, cannot be cancelled) and
-  sends `PLAYER_DIED` for the player entity that actually died.
+  reports the first death. Active Manhunt owns runner eligibility and calls
+  the companion API directly. Hunter deaths bypass the generic hook.
 - **Countdown + spectator.** `TransferCountdown` handles `PREPARE_TRANSFER`: every
   online player is set to spectator and sees an on-screen action-bar countdown,
   then the mod sends `TRANSFER_READY` so the proxy moves everyone. On the JOIN
-  event, players arriving in spectator are respawned into survival.
-- **Reliability.** `ProxyMessenger` commits a durable death outbox before sending or
+  event, the persisted end marker keeps late arrivals in spectator. A new
+  generation restores arriving spectators to survival.
+- **Reliability.** `ProxyMessenger` commits a durable death or victory before sending or
   allowing a companion completion latch. It reloads current-generation reports after
-  restart, waits for a current carrier when empty, and removes only matching durable
-  ACKs. UUID/generation correlation and proxy lifecycle replay prevent delayed retries
+  restart, waits for a current carrier when empty, and stops retrying only on a matching
+  ACK. The end marker survives acknowledgement. UUID/generation correlation and proxy lifecycle replay prevent delayed retries
   from ending a later run or recounting deaths (see `PROTOCOL.md`).
 - **Status reporting.** `StatusFileWriter` atomically refreshes `status.json`
   every second and on lifecycle events. The mod never touches world/playerdata
   files.
 
-### External reset watcher (Sisyphus) — outside this repo
+### Reset executor
 
-Only the contract is defined here; see `docs/RESET_CONTRACT.md`.
+The container entrypoint implements the executor in `docs/RESET_CONTRACT.md`.
+Manual installations supply an executor following the same contract.
 
 ## Server state machine
 

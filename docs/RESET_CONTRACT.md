@@ -7,7 +7,10 @@ resettable world directories.
 
 | File | Owner | Purpose |
 |------|-------|---------|
-| `death-outbox.json` | Fabric | Durable death intents/ACK removals; preserve across boot and reset |
+| `admitted-modifier.json` | Fabric | Generation-scoped assignment pinned at login |
+| `modifier.json` | Proxy | World, run and selected modifier assigned before player entry |
+| `run-completion.json` | Fabric | Legacy victory journal, retained for migration |
+| `death-outbox.json` | Fabric | First terminal event and ACK state, preserved across boot and reset |
 | `world-generation.json` | Executor creates; Fabric records use | Persistent world identity and first-use latch |
 | `status.json` | Fabric | Fresh heartbeat, real player count, boot and world identities |
 | `reset.pending.json` | Proxy | Durable expected reset, retained until verified completion |
@@ -43,6 +46,12 @@ present, the entrypoint creates a unique unused generation without wiping anythi
 classified as used. A non-container executor must establish initial preparation
 under the same conditions; Fabric alone conservatively treats missing identity as
 an existing used world. Invalid metadata cannot advertise readiness.
+
+For manual installs use `scripts/provision_backend.sh` as described in the README.
+Both use flags must be JSON booleans. A ready heartbeat requires zero players
+and an unused world. Before TERM the executor requires one heartbeat document
+less than five seconds old and at most five seconds ahead. The post-stop check
+binds to the captured request independently of shutdown duration.
 
 ## Heartbeat
 
@@ -86,10 +95,19 @@ must set it too: tick-based heartbeats require empty servers to keep ticking.
   "serverId": "a",
   "requestId": "912df9d6-246a-407f-ac1d-23e9f058a319",
   "requestedAt": "2026-10-13T04:59:00Z",
+  "completedRunId": "68e96869-0738-463b-870f-f9d95bdb67a3",
   "previousGenerationId": "fc11920a-40c1-439f-a78e-686f9bb51c2f",
   "previousBootId": "7015912b-07d5-4e88-90fa-598e312244f3"
 }
 ```
+
+Each source uses its own checkpointed assignment. For a first run without a timer
+ID the proxy assigns that source's generation. Unverified assignments keep
+their worlds quarantined for operator review.
+The backend echoes `acknowledgedRunId` and `acknowledgedResetId` only while
+empty and both files agree on the boot, world, server, completed run and request.
+The completed run and world must also match the original assignment in `modifier.json`.
+The executor verifies these fields against both request files and the on-disk world.
 
 The proxy installs its in-memory reset latch under the transfer lock, atomically
 writes the durable expectation, then atomically publishes the request. An old
@@ -111,7 +129,9 @@ requests never qualify. The executor still requires an exact boot match.
 1. Require a schema-2 request for this backend. Before stopping a running JVM,
    require its fresh `resetting` heartbeat, `playerCount: 0`, and the request's
    previous generation and boot identities. Never wipe a running occupied world.
-2. Stop the JVM and wait for it to exit.
+2. Capture the authorized request. Stop the JVM and wait for it to exit.
+   Recheck both request files, the world identity and empty acknowledgement
+   against the captured request. On disagreement preserve the world.
 3. Delete `world/`, `world_nether/`, `world_the_end/`, `playerdata/`, `stats/`, and
    `advancements/`. Preserve `config/linkedhardcore/`, including `death-outbox.json`,
    and the proxy's persisted state. Retired death reports remain quarantined by generation.
@@ -127,19 +147,20 @@ requests never qualify. The executor still requires an exact boot match.
    `reset.pending.json`, promotes the backend to `READY`, and resumes the wait.
 
 The container implements steps 1–4 in `docker/entrypoint.sh`. Its restart policy
-performs step 5. A valid request remaining at container boot is completed before
-launching a JVM; interruption during wipe/preparation therefore retries safely.
+performs step 5. A leftover request never authorizes deletion at boot.
+Boot the same generation for a new handshake. When the requested unused generation
+is already committed, consume the leftover request without wiping again.
 The id-only `RESET_COMPLETE` protocol message merely triggers the same file
 validation. It cannot independently acknowledge a reset.
 
-A used empty standby is prepared when a death needs a fresh destination. Logout
+A used empty standby stays intact, even when no other destination is ready. Logout
 alone never schedules a wipe. Sources are scheduled only after all transfers
 succeed and each source is empty.
 
 ## Upgrading and custom executors
 
 Update the proxy, every backend mod, and the executor together. Drain outstanding
-schema-1 resets with the previous executor before upgrading; schema-1 status or
+resets before upgrade. Requests lacking completed run evidence block reuse. Legacy schema-1 status or
 reset files do not prove schema-2 completion. Do not clear pending files or relabel
 an existing world as unused to bypass the gate. Existing worlds are preserved on
 ordinary startup; their next requested reset establishes schema-2 preparation.

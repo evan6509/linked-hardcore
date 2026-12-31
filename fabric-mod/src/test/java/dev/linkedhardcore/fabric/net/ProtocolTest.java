@@ -104,4 +104,14 @@ class ProtocolTest {
         assertTrue(inbound.isDeathCounters());
         assertEquals(List.of(new Protocol.DeathCounter(player, "player-one", 3)), inbound.deathCounters());
     }
+
+    @Test void sharedV4Corpus() throws Exception {
+        for (String line : java.nio.file.Files.readAllLines(java.nio.file.Path.of("../docs/v4-frames.txt"))) {
+            String[] fields = line.split(" ");
+            if (!fields[0].equals("backend")) continue;
+            byte[] frame = java.util.HexFormat.of().parseHex(fields[2]);
+            assertEquals(Boolean.parseBoolean(fields[1]), Protocol.decode(frame).opcode() != 0, line);
+        }
+    }
+
 }

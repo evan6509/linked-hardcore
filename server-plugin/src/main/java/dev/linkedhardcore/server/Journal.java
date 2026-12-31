@@ -44,11 +44,45 @@ final class Journal {
             return new Run(1, serverId, generationId, next, killed, restore);
         }
 
-        Run remember(UUID id, GameMode mode) {
-            var modes = new HashMap<>(restore);
-            if (mode == null) modes.remove(id);
-            else modes.put(id, mode);
-            return new Run(1, serverId, generationId, phase, victim, modes);
+    }
+
+    private record Restoration(UUID player, GameMode mode) {}
+    private final Map<UUID, GameMode> restorations = new HashMap<>();
+
+    GameMode restoration(UUID player) { return restorations.get(player); }
+    int restorationCount() { return restorations.size(); }
+
+    // A single fixed-size record per offline or spectating player. Migrate the old
+    // map only after all its records exist, so an interrupted upgrade is repeatable.
+    private void loadRestorations() throws IOException {
+        Path folder = Files.createDirectories(directory.resolve("restore"));
+        try (var paths = Files.list(folder)) {
+            for (Path path : paths.filter(p -> p.toString().endsWith(".json")).toList()) {
+                var record = read("restore/" + path.getFileName(), Restoration.class);
+                if (record.player == null || record.mode == null || record.mode == GameMode.SPECTATOR
+                        || !path.getFileName().toString().equals(record.player + ".json"))
+                    throw new IOException("Invalid restoration " + path);
+                restorations.put(record.player, record.mode);
+            }
+        }
+        if (!current.restore.isEmpty()) {
+            for (var entry : current.restore.entrySet()) {
+                GameMode prior = restoration(entry.getKey());
+                if (prior != null && prior != entry.getValue()) throw new IOException("Conflicting restoration");
+                remember(entry.getKey(), entry.getValue());
+            }
+            save(new Run(1, "", "", current.phase, current.victim, Map.of()));
+        }
+    }
+
+    void remember(UUID id, GameMode mode) throws IOException {
+        String name = "restore/" + id + ".json";
+        if (mode == null) {
+            Files.delete(directory.resolve(name));
+            restorations.remove(id);
+        } else {
+            write(name, new Restoration(id, mode));
+            restorations.put(id, mode);
         }
     }
 
@@ -99,6 +133,7 @@ final class Journal {
                 save(current.change(Phase.PLAYING, null));
             }
         }
+        if (!backend()) loadRestorations();
     }
 
     boolean backend() { return !serverId.isEmpty(); }
@@ -165,7 +200,7 @@ final class Journal {
     private void write(String name, Object data) throws IOException {
         byte[] bytes = JSON.toJson(data).getBytes(java.nio.charset.StandardCharsets.UTF_8);
         if (bytes.length > LIMIT) throw new IOException("Oversize " + name);
-        Path tmp = Files.createTempFile(directory, name, ".tmp");
+        Path tmp = Files.createTempFile(directory, directory.resolve(name).getFileName().toString(), ".tmp");
         try {
             Files.write(tmp, bytes);
             Files.move(tmp, directory.resolve(name), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);

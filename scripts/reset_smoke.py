@@ -21,9 +21,10 @@ import uuid
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def executor(function, directory):
-    subprocess.run(["bash", "-c", 'source "$1"; SERVER_ID=a; "$2" "$3"', "fixture",
-                    str(ROOT / "docker/entrypoint.sh"), function, str(directory)], check=True)
+def executor(function, directory, *args):
+    return subprocess.run(["bash", "-c", 'source "$1"; SERVER_ID=a; shift; "$@"', "fixture",
+                           str(ROOT / "docker/entrypoint.sh"), function, str(directory), *args],
+                          check=True, text=True, stdout=subprocess.PIPE).stdout.strip()
 
 
 def read_json(path):
@@ -142,6 +143,9 @@ def main():
             world = read_json(metadata / "world-generation.json")
             world["used"] = True  # Isolated fixture models prior play; the JVM is stopped.
             (metadata / "world-generation.json").write_text(json.dumps(world))
+            run_id = str(uuid.uuid4())
+            (metadata / "modifier.json").write_text(json.dumps({
+                "generationId": initial["generationId"], "runId": run_id, "modifier": "none"}))
             # Model a committed report with no connected plugin-message carrier.
             outbox_file = metadata / "death-outbox.json"
             committed_death = json.dumps({"schemaVersion": 1, "protocolVersion": 3, "serverId": "a",
@@ -151,6 +155,10 @@ def main():
             (metadata / "status.json").unlink()
             print("Restarting the used world; checking idle heartbeat for 65+ seconds.", flush=True)
             resumed = backend.start("live")
+            migrated = read_json(outbox_file)
+            assert migrated["deaths"] == json.loads(committed_death)["deaths"]
+            assert migrated["terminal"] == {"event": migrated["deaths"][0], "victory": False, "acknowledged": False}
+            committed_death = outbox_file.read_text()  # The v3 upgrade happens only once.
             assert resumed["generationId"] == initial["generationId"]
             assert resumed["bootId"] != initial["bootId"]
             before = resumed["updatedAt"]
@@ -171,13 +179,15 @@ def main():
             request_id = str(uuid.uuid4())
             request = {"schemaVersion": 2, "serverId": "a", "requestId": request_id,
                        "requestedAt": after["updatedAt"], "previousGenerationId": after["generationId"],
-                       "previousBootId": after["bootId"]}
+                       "previousBootId": after["bootId"], "completedRunId": run_id}
             for name in ("reset.pending.json", "reset.request.json"):
                 (metadata / name).write_text(json.dumps(request))
             resetting = backend.wait_status("resetting")
-            executor("reset_is_safe", directory)
+            assert resetting["acknowledgedRunId"] == request["completedRunId"]
+            assert resetting["acknowledgedResetId"] == request_id
+            authorization = executor("reset_is_safe", directory)
             backend.stop()
-            executor("complete_world_reset", directory)
+            executor("complete_world_reset", directory, authorization)
             assert not sentinel.exists() and not (metadata / "status.json").exists()
             assert not (metadata / "reset.request.json").exists()
             assert (metadata / "reset.pending.json").exists()
